@@ -146,6 +146,13 @@ static void do_cmd(int argc, char **argv) {
       done_x += dx;
       done_y += dy;
     }
+    // The first motion away from the origin reaches the compositor but not the
+    // client under the pointer, so a target within one step of the origin
+    // (both coordinates under 256) would leave the client believing the
+    // pointer is still at (0, 0). A final zero motion delivers the position.
+    zwlr_virtual_pointer_v1_motion(ptr, now_ms(), wl_fixed_from_double(0.0),
+                                   wl_fixed_from_double(0.0));
+    zwlr_virtual_pointer_v1_frame(ptr);
     wl_display_flush(dpy);
   } else {
     fprintf(stderr, "bad command: %s\n", op);
