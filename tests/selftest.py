@@ -780,6 +780,7 @@ def test_a_headless_session_maps_nothing_and_is_sized_exactly() -> None:
 def test_a_declared_control_is_found_without_reading_the_screen() -> None:
     """The accessibility path, end to end, against a real toolkit."""
     require("niri")
+    require("Xvfb")
     require("gnome-text-editor")
     if H.find_a11y_programs() is None:
         raise _Skip("the at-spi accessibility bus is not installed")
