@@ -175,6 +175,20 @@ def test_focus_is_returned_only_while_the_session_holds_it() -> None:
         H.host_focused, H.run = original_focused, original_run
 
 
+def test_a_bus_that_failed_to_start_says_why() -> None:
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        check("no log, nothing to add", H.a11y_bus_failure(root) == "", "")
+        (root / "a11y.log").write_text(
+            "ERROR dirwatch_add @ ../src/util/dirwatch.c +122: No space left on device\n"
+            "      launcher_load_service_dir @ ../src/launch/launcher.c +788\n"
+            "Failed to launch bus: Bus exited with code 1\n"
+        )
+        reason = H.a11y_bus_failure(root)
+        check("the bus's own error is reported",
+              "No space left on device" in reason and "a11y.log" in reason, reason)
+
+
 def test_a_session_is_named_after_its_program() -> None:
     live = {"my-app", "my-app-2"}
 
@@ -2091,6 +2105,7 @@ def main() -> int:
         test_start_takes_the_program_and_its_arguments_verbatim,
         test_hover_resolves_a_target_like_click,
         test_focus_is_returned_only_while_the_session_holds_it,
+        test_a_bus_that_failed_to_start_says_why,
         test_a_session_is_named_after_its_program,
         test_an_action_reports_in_one_line,
         test_an_observation_leads_with_the_window_and_nothing_else,

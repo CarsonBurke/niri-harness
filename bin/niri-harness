@@ -1823,6 +1823,24 @@ def nodes_for_window(
     return [node for node in nodes if node["frame"] in matched]
 
 
+def a11y_bus_failure(root: Path) -> str:
+    """Why the session's accessibility bus is not answering, if it said.
+
+    The probe only learns that the bus did not reply. The bus's own reason -
+    say, dbus-broker exhausting the user's inotify watches - is in the
+    session's a11y log, and it is environmental: no change to the application
+    will bring the tree back, so it is worth saying rather than leaving the
+    caller to suspect the application.
+    """
+    log = root / "a11y.log"
+    try:
+        lines = log.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    errors = [line.strip() for line in lines if line.lstrip().startswith("ERROR")]
+    return f"; the accessibility bus failed: {errors[-1]} (see {log})" if errors else ""
+
+
 def a11y_runs(
     session: Session, *, window_match: str | None = None, budget: float = 5.0
 ) -> tuple[list[TextRun] | None, str | None]:
@@ -1855,7 +1873,7 @@ def a11y_runs(
     except OSError as error:
         return None, f"the probe could not be run ({error.strerror or error})"
     if proc.returncode != 0:
-        return None, "the probe exited without an answer"
+        return None, "the probe exited without an answer" + a11y_bus_failure(session.root)
     try:
         payload = json.loads(proc.stdout or b"null")
     except json.JSONDecodeError:
