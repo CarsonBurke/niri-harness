@@ -106,17 +106,45 @@ exit status and the end of its output. If it keeps running but never maps one,
 | `--no-window-wait` | Return once the compositor is up, for commands that never open a window. |
 | `--timeout SECONDS` | How long to wait for the window (default 40). |
 
-`list` shows sessions and `stop [NAME]` tears one down. `env [NAME]` prints
-`export` lines for the session's `WAYLAND_DISPLAY`, `NIRI_SOCKET` and private
-`DBUS_SESSION_BUS_ADDRESS`, so you can point your own tools at it:
+`list` shows sessions and whether each is live or dead. `stop [NAME]` tears one down. `env [NAME]` prints
+`export` lines for the session's `WAYLAND_DISPLAY`, `NIRI_SOCKET`, private
+`DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, so you can point your own tools at it:
 `eval "$(niri-harness env)"`. Like every other command, these pick the only
-running session when you do not name one.
+running session when you do not name one. Everything you start from that shell
+afterwards belongs to the session, and `stop` and `gc` end it along with the
+session.
 
 For scripts, prefer `niri-harness --session NAME exec -- COMMAND [ARG...]`. It
 refuses to run anything unless that session is live, and it removes the
 caller's own `WAYLAND_DISPLAY`, `NIRI_SOCKET`, `DISPLAY`, `XAUTHORITY` and bus
 address instead of layering the session's on top. So a helper whose session
 failed to start fails too, instead of acting on your desktop.
+
+Each private bus gets its own runtime directory, with access restricted to your
+user. Its document portal mounts live there, so stopping a nested session cannot
+remove the host desktop's document mount and prevent Flatpak apps from launching.
+`WAYLAND_DISPLAY` points to the nested compositor's socket by absolute path.
+`stop` ends everything that carries the private runtime, including the bus
+daemon and the services it activated (document portal, permission store,
+gvfs), which outlive the session otherwise. It then unmounts their FUSE
+filesystems, lazily if they are busy, and removes the directory. If a
+filesystem still cannot be unmounted, it leaves the directory in place and
+reports its path. A command that runs `stop` from inside the session, through
+`exec`, is not ended along with it.
+
+`gc` cleans up after sessions that are over: dead records, and private runtimes
+no running session uses, with the processes and mounts still in them. A runtime
+counts as in use while the compositor of the session that made it is running,
+whichever state directory that session was started with. Runtimes changed in
+the last minute are left alone, because a session still starting may not have
+recorded its runtime yet; `--grace SECONDS` changes that, down to 5 seconds.
+`gc --dry-run` counts what would go without touching anything. It never touches
+the desktop's own runtime or the services in it.
+
+`--env XDG_RUNTIME_DIR=...` is rejected for private sessions. `--host-bus` keeps
+the desktop's runtime and the inherited bus. A harness command run inside a
+session always works in the desktop's runtime, so it finds the same sessions as
+one run outside.
 
 ### 2. Look
 
@@ -258,9 +286,11 @@ Screenshots use `grim`'s screencopy protocol rather than niri's screenshot
 action, so they never touch your clipboard or send notifications.
 
 `stop` kills the session's whole process group, including the
-accessibility bus, which otherwise outlives the app. Before it signals
-anything, it checks both the recorded pid and that process's start time, so a
-stale record can never kill an unrelated process that has reused the pid.
+accessibility bus, which otherwise outlives the app. Before it signals the
+group, it checks both the recorded pid and that process's start time, so a
+stale record can never kill an unrelated process that has reused the pid. It
+then ends every process started with the session's private runtime, which it
+recognises by that directory in the process's environment.
 
 The nested niri config (`share/nested.kdl`) turns off animations, hot corners,
 gaps and key repeat. Screenshots then show settled frames, the pointer cannot
@@ -277,6 +307,9 @@ keys.
   Read the output it prints, or the whole of `ROOT/session.log`; the error
   names the file. If the app is single-instance, check that you did not pass
   `--host-bus`.
+- **`stop` says "runtime retained at ...", or `$XDG_RUNTIME_DIR` fills up with
+  `nh-*` directories.** Run `niri-harness gc`. It also cleans up after sessions
+  that crashed or were never stopped.
 - **A control is missing from `observe`.** It may be disabled, off screen, or
   unreadable to OCR at the current size. Try `--observer ocr`, or a larger
   `--width`.
@@ -293,7 +326,9 @@ light-on-dark text. End-to-end tests start real nested sessions. They check
 that a terminal's output can be read back, that a bad command fails fast, that
 a session does not share your D-Bus session, that a headless session maps no
 host window, that a GTK app can be driven through its tree without reading any
-pixels, and that `stop` leaves no processes behind.
+pixels, that `stop` leaves no processes or mounts behind even after the
+compositor crashed, and that `gc` clears a crashed session while keeping a live
+one.
 
 Tests whose dependencies are missing are skipped, with a message. The
 `--backend window` test also skips by default because it maps a window on your

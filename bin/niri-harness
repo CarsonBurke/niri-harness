@@ -26,9 +26,12 @@ screenshot space disagree with pointer space.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
+import math
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -45,6 +48,20 @@ VKBD = BUILD_DIR / "vkbd"
 NESTED_CONFIG = HARNESS_ROOT / "share" / "nested.kdl"
 A11Y_PROBE = HARNESS_ROOT / "share" / "a11y_probe.py"
 TESSDATA = HARNESS_ROOT / "share" / "tessdata"
+
+# A private runtime is always what `private_bus` makes of
+# `mktemp -d $XDG_RUNTIME_DIR/nh-XXXXXXXX`. Everything that ends processes or
+# unmounts filesystems by runtime checks for that shape first, so a damaged
+# record can never aim it at the desktop's own runtime and the services there.
+PRIVATE_RUNTIME = re.compile(r"nh-[A-Za-z0-9]{8}")
+
+# A command run inside a session - through `exec`, or after
+# `eval "$(niri-harness env)"` - inherits that session's private runtime. The
+# harness itself belongs to the desktop's: its records live there, new sessions
+# are made there, and anything it started while carrying a session's runtime
+# would be ended along with that session.
+if PRIVATE_RUNTIME.fullmatch(Path(os.environ.get("XDG_RUNTIME_DIR", "/")).name):
+    os.environ["XDG_RUNTIME_DIR"] = str(Path(os.environ["XDG_RUNTIME_DIR"]).parent)
 
 STATE_DIR = Path(
     os.environ.get("NIRI_HARNESS_STATE")
@@ -277,6 +294,275 @@ def fit_nested_viewport(session: Session, width: int) -> str:
 # sessions
 
 
+def application_runtime(root: Path) -> Path | None:
+    try:
+        value = (root / "session.runtime").read_text().strip()
+    except OSError:
+        return None
+    return Path(value) if value else None
+
+
+# How long `gc` leaves a runtime alone by default after it last changed. A
+# session that is still starting has made its runtime but may not yet have
+# recorded it or started anything that carries it.
+GC_GRACE = 60.0
+# The least `--grace` can be. Making a runtime and recording it are a few
+# instructions apart in the launcher; this covers that gap, and `gc` reading
+# the process table and the records at slightly different moments.
+GC_MIN_GRACE = 5.0
+
+
+def is_private_runtime(path: Path) -> bool:
+    return (
+        path.is_absolute()
+        and ".." not in path.parts
+        and PRIVATE_RUNTIME.fullmatch(path.name) is not None
+    )
+
+
+def process_environment(pid: int) -> dict[str, str] | None:
+    """The environment `pid` was started with, or None if it cannot be read.
+
+    This is the environment at exec time. A shell that exports something later
+    does not show it here, but every program it starts afterwards does.
+    """
+    try:
+        data = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    variables = {}
+    for item in data.decode(errors="replace").split("\0"):
+        key, sep, value = item.partition("=")
+        if sep:
+            variables[key] = value
+    return variables
+
+
+def process_runtime(pid: int) -> Path | None:
+    value = (process_environment(pid) or {}).get("XDG_RUNTIME_DIR")
+    return Path(value) if value else None
+
+
+def process_parent(pid: int) -> int | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def own_lineage() -> set[int]:
+    """This process and every one above it.
+
+    A command run through `exec` carries the session's runtime, so a script
+    that stops its own session from inside it would otherwise end itself and
+    the shell waiting on it.
+    """
+    lineage = set()
+    pid: int | None = os.getpid()
+    while pid and pid not in lineage:
+        lineage.add(pid)
+        pid = process_parent(pid)
+    return lineage
+
+
+def proc_pids() -> list[int]:
+    return [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+
+
+def runtime_processes() -> dict[Path, list[int]]:
+    """Every process started in a private runtime, other than this one and its
+    callers, by runtime.
+
+    The private bus exports the runtime before it starts, so the bus, the
+    application and everything either of them launches carries it - including
+    the services the bus activates, which outlive both and are reparented to the
+    service manager, out of the session's process group. The directory name is
+    unique on this machine, so carrying it is proof of belonging on its own.
+    """
+    spared = own_lineage()
+    found: dict[Path, list[int]] = {}
+    for pid in proc_pids():
+        runtime = process_runtime(pid)
+        if pid not in spared and runtime is not None and is_private_runtime(runtime):
+            found.setdefault(runtime, []).append(pid)
+    return found
+
+
+def end_runtime_processes(runtime: Path, pids: list[int]) -> int:
+    """End everything started in `runtime`, and return how many there were.
+
+    Each process is pinned with a pidfd and checked again before it is
+    signalled, so a number reissued between the scan and the signal is never
+    hit.
+    """
+    pinned: dict[int, int] = {}
+    for pid in pids:
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        if process_runtime(pid) == runtime:
+            pinned[pid] = fd
+        else:
+            os.close(fd)
+    try:
+        remaining = dict(pinned)
+        for signal_number in (signal.SIGTERM, signal.SIGKILL):
+            for fd in remaining.values():
+                try:
+                    signal.pidfd_send_signal(fd, signal_number)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + 1.0
+            while remaining and (left := deadline - time.monotonic()) > 0:
+                # A pidfd turns readable when its process exits, reaped or not.
+                poller = select.poll()
+                for fd in remaining.values():
+                    poller.register(fd, select.POLLIN)
+                ready = {fd for fd, _ in poller.poll(left * 1000)}
+                for pid in [p for p, fd in remaining.items() if fd in ready]:
+                    del remaining[pid]
+                    reaped(pid)
+            if not remaining:
+                break
+    finally:
+        for fd in pinned.values():
+            os.close(fd)
+    return len(pinned)
+
+
+def mounts_under(path: Path) -> list[Path]:
+    """Mount points at or below `path`, deepest first."""
+    mounts = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        escaped = line.split()[4]
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), escaped))
+        if mount == path or path in mount.parents:
+            mounts.append(mount)
+    return sorted(mounts, key=lambda m: len(m.parts), reverse=True)
+
+
+def unmount(mount: Path) -> bool:
+    """Detach one FUSE filesystem, lazily if it is still busy."""
+    fusermount = shutil.which("fusermount3") or shutil.which("fusermount")
+    if fusermount is None:
+        return False
+    for options in (["-u"], ["-u", "-z"]):
+        try:
+            done = subprocess.run(
+                [fusermount, *options, str(mount)],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if done.returncode == 0:
+            return True
+    return False
+
+
+@dataclass
+class RuntimeCleanup:
+    processes: int = 0
+    mounts: int = 0
+    # Whether the directory is gone, including when it already was.
+    removed: bool = False
+
+
+def remove_runtime(
+    runtime: Path,
+    pids: list[int] | None = None,
+    live: set[Path] | None = None,
+) -> RuntimeCleanup:
+    """End what was started in a private runtime, unmount it and delete it.
+
+    The document portal and gvfs are activated by the session's bus and outlive
+    it, and each holds a FUSE mount in the runtime. Their mounts are detached
+    before the directory is removed: deleting through a live mount would delete
+    what it serves, and through a dead one fails with ENOTCONN.
+
+    A runtime some running session still uses is left alone. A session root can
+    be reused by a later session while a record of the earlier one survives,
+    and the root then names the later session's runtime, not the earlier one's.
+
+    `pids` and `live` save a caller that has already worked them out a rescan.
+    """
+    result = RuntimeCleanup()
+    if not is_private_runtime(runtime):
+        return result
+    if pids is None or live is None:
+        by_runtime = runtime_processes()
+        pids = by_runtime.get(runtime, [])
+        live = live_runtimes(by_runtime)
+    if runtime in live or any(runtime in other.parents for other in live):
+        print(f"runtime retained at {runtime}: a running session is using it",
+              file=sys.stderr)
+        return result
+    result.processes = end_runtime_processes(runtime, pids)
+    deadline = time.monotonic() + 0.5
+    while (mounts := mounts_under(runtime)) and time.monotonic() < deadline:
+        # A FUSE daemon that exits cleanly unmounts itself; let it.
+        time.sleep(0.05)
+    for mount in mounts:
+        result.mounts += unmount(mount)
+    deadline = time.monotonic() + 1.5
+    while (mounts := mounts_under(runtime)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if mounts:
+        print(f"runtime retained at {runtime}: {mounts[0]} is still mounted",
+              file=sys.stderr)
+        return result
+    try:
+        remove_tree_on_one_filesystem(runtime)
+        result.removed = True
+    except FileNotFoundError:
+        result.removed = True
+    except OSError as error:
+        print(f"runtime retained at {runtime}: {error}", file=sys.stderr)
+    return result
+
+
+def remove_tree_on_one_filesystem(top: Path) -> None:
+    """`rm -r --one-file-system`, refusing rather than skipping.
+
+    The mount table was empty a moment ago, but a service that escaped the
+    sweep could mount again before the walk reaches it, and deleting through
+    the document portal's mount deletes the files it exports. Every directory
+    is checked to be on the runtime's own filesystem once it is open, so a
+    mount that appears at any point is never entered.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def clear(fd: int, device: int) -> None:
+        if os.fstat(fd).st_dev != device:
+            raise OSError(errno.EBUSY, "a filesystem is mounted inside it")
+        for entry in os.scandir(fd):
+            if entry.is_dir(follow_symlinks=False):
+                child = os.open(entry.name, flags, dir_fd=fd)
+                try:
+                    clear(child, device)
+                finally:
+                    os.close(child)
+                os.rmdir(entry.name, dir_fd=fd)
+            else:
+                os.unlink(entry.name, dir_fd=fd)
+
+    fd = os.open(top, flags)
+    try:
+        clear(fd, os.fstat(fd).st_dev)
+    finally:
+        os.close(fd)
+    os.rmdir(top)
+
+
+def cleanup_runtime(root: Path) -> RuntimeCleanup:
+    """Remove a stopped session's private runtime and everything still in it."""
+    runtime = application_runtime(root)
+    if runtime is None:
+        return RuntimeCleanup()
+    return remove_runtime(runtime)
+
+
 @dataclass
 class Session:
     name: str
@@ -306,7 +592,18 @@ class Session:
 
     @property
     def env(self) -> dict[str, str]:
-        return {"WAYLAND_DISPLAY": self.display, "NIRI_SOCKET": self.socket}
+        variables = {"WAYLAND_DISPLAY": self.display, "NIRI_SOCKET": self.socket}
+        if runtime := self.runtime:
+            # The compositor stays in its original runtime. Clients on the
+            # private bus must reach its socket explicitly from their own.
+            variables["WAYLAND_DISPLAY"] = str(Path(self.socket).parent / self.display)
+            variables["XDG_RUNTIME_DIR"] = str(runtime)
+        return variables
+
+    @property
+    def runtime(self) -> Path | None:
+        """The private application's runtime, recorded before its bus starts."""
+        return application_runtime(self.root)
 
     @property
     def bus(self) -> str | None:
@@ -544,6 +841,17 @@ def private_bus(command: str, root: Path) -> str:
         f"{command}\n"
     )
     return (
+        # Independent buses must not activate document portals against the
+        # same runtime/doc mount: a second portal can replace the host mount
+        # and remove it on exit. Allocate before starting the bus so activated
+        # services inherit the private runtime too. Keep the compositor's
+        # socket reachable after changing the runtime used by its clients.
+        'case "$WAYLAND_DISPLAY" in /*) ;; '
+        '*) export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;; esac\n'
+        'runtime=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/nh-XXXXXXXX") || exit 1\n'
+        f'printf "%s\\n" "$runtime" > {shell_quote(str(root / "session.runtime"))} '
+        '|| { rmdir "$runtime"; exit 1; }\n'
+        'export XDG_RUNTIME_DIR="$runtime"\n'
         f"exec dbus-run-session -- /bin/sh -c {shell_quote(inner)}"
         f" >>{shell_quote(str(root / 'bus.log'))} 2>&1"
     )
@@ -777,6 +1085,11 @@ def start_session(
             " requested on your own bus opens on your own desktop, which is"
             " what --portal is for keeping inside the session"
         )
+    if not host_bus and "XDG_RUNTIME_DIR" in env_overrides:
+        raise HarnessError(
+            "XDG_RUNTIME_DIR is managed by the private session; "
+            "omit this override or use --host-bus"
+        )
     existing = session_file(name)
     if existing.exists():
         previous = load_session(name)
@@ -802,6 +1115,7 @@ def start_session(
     status = root / "session.rc"
     status.unlink(missing_ok=True)
     (root / "session.bus").unlink(missing_ok=True)
+    (root / "session.runtime").unlink(missing_ok=True)
     log = root / "session.log"
 
     if portal:
@@ -905,6 +1219,7 @@ def start_session(
             except subprocess.TimeoutExpired:
                 xvfb.kill()
                 xvfb.wait(timeout=2.0)
+        cleanup_runtime(root)
         return HarnessError(message)
 
     deadline = time.monotonic() + timeout
@@ -913,7 +1228,13 @@ def start_session(
             text = handshake.read_text()
             display = re.search(r"WAYLAND_DISPLAY=(\S+)", text)
             socket = re.search(r"NIRI_SOCKET=(\S+)", text)
-            if display and socket:
+            if not host_bus and application_runtime(root) is None and status.exists():
+                code = status.read_text().strip() or "?"
+                raise abandon(
+                    f"private session setup exited with status {code}. "
+                    f"{application_output(root)}"
+                )
+            if display and socket and (host_bus or application_runtime(root) is not None):
                 session = Session(
                     name=name,
                     display=display.group(1),
@@ -1237,8 +1558,15 @@ def stop_session(session: Session, *, timeout: float = 10.0) -> str:
     so it is reaped separately, after the group rather than with it: its
     clients should lose their windows before they lose their display.
     """
+    if os.getpgid(0) == session.pid:
+        # Called by the session's own program, which shares the compositor's
+        # process group: leave it, or the sweep ends this before the cleanup.
+        os.setpgid(0, 0)
     try:
         if not session.alive():
+            return "already stopped"
+        if session.pid_start is not None and process_start(session.pid) != session.pid_start:
+            # The pid is somebody else's now; there is no compositor to ask.
             return "already stopped"
         session.niri("action", "quit", "--skip-confirmation", check=False, timeout=5)
         deadline = time.monotonic() + timeout
@@ -1252,6 +1580,7 @@ def stop_session(session: Session, *, timeout: float = 10.0) -> str:
             session.pid, session.root, session.boot, session.pid_start
         )
         stop_xvfb(session)
+        cleanup_runtime(session.root)
         session_file(session.name).unlink(missing_ok=True)
 
 
@@ -1863,7 +2192,7 @@ def a11y_runs(
     try:
         proc = subprocess.run(
             [sys.executable, str(A11Y_PROBE), str(budget)],
-            env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": bus},
+            env={**os.environ, **session.env, "DBUS_SESSION_BUS_ADDRESS": bus},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=budget + 10,
@@ -3006,6 +3335,24 @@ def build_parser() -> argparse.ArgumentParser:
     command("list", "list known sessions", "--json")
     stop = command("stop", "stop a session", "--session", "--json")
     stop.add_argument("name", nargs="?")
+    gc_cmd = command(
+        "gc", "clean up after sessions that are over: their services, mounts and runtimes",
+        "--json",
+    )
+    gc_cmd.add_argument(
+        "--dry-run", action="store_true", help="count what would go, and touch nothing"
+    )
+    gc_cmd.add_argument(
+        "--grace",
+        type=float,
+        default=GC_GRACE,
+        metavar="SECONDS",
+        help=(
+            "leave runtimes changed this recently alone, since a session still"
+            f" starting may not have recorded its own yet (default: {GC_GRACE:g},"
+            f" at least {GC_MIN_GRACE:g})"
+        ),
+    )
     env_cmd = command("env", "print a session's nested environment", "--session")
     env_cmd.add_argument("name", nargs="?")
 
@@ -3451,6 +3798,146 @@ def stop_command(args) -> int:
     return 0
 
 
+def runtime_base() -> Path:
+    """Where private runtimes are made: the desktop's runtime, which is this
+    process's own even when it was run inside a session (see STATE_DIR)."""
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+
+def harness_compositors() -> dict[int, Path]:
+    """Every running nested compositor this tool started, and its session root.
+
+    Found from command lines rather than records, so that sessions started
+    under another state directory count as well. The harness always starts its
+    compositor as `-c ROOT/nested.kdl -- ROOT/launch.sh`, whatever the program
+    is called, and the desktop's own compositor is never started that way.
+    """
+    found = {}
+    for pid in proc_pids():
+        argv = (process_cmdline(pid) or "").split("\0")
+        try:
+            config = Path(argv[argv.index("-c") + 1])
+            launcher = Path(argv[argv.index("--") + 1])
+        except (ValueError, IndexError):
+            continue
+        if launcher.name == "launch.sh" and launcher.parent == config.parent:
+            found[pid] = config.parent
+    return found
+
+
+def live_runtimes(by_runtime: dict[Path, list[int]]) -> set[Path]:
+    """Every private runtime that a running session could still be using.
+
+    A runtime is in use for as long as the compositor of the session that made
+    it is running. That is established two ways, so that losing either one
+    cannot make a live session look dead: the session root recorded the
+    runtime, or something carrying the runtime still descends from the
+    compositor, as the bus and the application do. Nothing else is evidence.
+    The bus daemon and the services it activated survive the session they
+    belonged to - which is the leak this cleans up - so their being alive, or
+    their bus still answering, says nothing about the session.
+    """
+    compositors = harness_compositors()
+    live = {s.runtime for s in list_sessions() if s.alive() and s.runtime}
+    for pid, root in compositors.items():
+        if runtime := application_runtime(root):
+            live.add(runtime)
+        # A compositor started from inside another session, by a version that
+        # did not return to the desktop's runtime first, carries that one.
+        if (outer := process_runtime(pid)) and is_private_runtime(outer):
+            live.add(outer)
+    for runtime, pids in by_runtime.items():
+        if runtime in live:
+            continue
+        if any(descends_from(pid, compositors) for pid in pids):
+            live.add(runtime)
+    return live
+
+
+def descends_from(pid: int, ancestors) -> bool:
+    seen = set()
+    ancestor = process_parent(pid)
+    while ancestor and ancestor > 1 and ancestor not in seen:
+        if ancestor in ancestors:
+            return True
+        seen.add(ancestor)
+        ancestor = process_parent(ancestor)
+    return False
+
+
+def session_is_over(session: Session, compositors: dict[int, Path]) -> bool:
+    """Whether a record describes a session that has certainly ended.
+
+    Not the same as `alive()`, which also fails for a compositor that is still
+    running but whose socket has been removed - and stopping that would take
+    the running session down with it.
+    """
+    if session.boot is not None and session.boot != boot_id():
+        return True
+    if any(root.resolve() == session.root.resolve() for root in compositors.values()):
+        return False
+    began = process_start(session.pid)
+    if began is None:
+        return True
+    # A pid in use with no start time on record proves nothing either way.
+    return session.pid_start is not None and began != session.pid_start
+
+
+def collect_garbage(*, dry_run: bool = False, grace: float = GC_GRACE) -> dict:
+    """Clean up after sessions that are provably over, and only those."""
+    grace = max(grace, GC_MIN_GRACE)
+    records = 0
+    compositors = harness_compositors()
+    for session in list_sessions():
+        if session_is_over(session, compositors):
+            records += 1
+            if not dry_run:
+                stop_session(session)
+    base = runtime_base()
+    # Runtimes whose directory has already gone still count: their services
+    # can outlive it.
+    by_runtime = runtime_processes()
+    found = {path for path in base.glob("nh-*") if path.is_dir() and is_private_runtime(path)}
+    found.update(runtime for runtime in by_runtime if runtime.parent == base)
+    live = live_runtimes(by_runtime)
+    summary = {"records": records, "runtimes": 0, "processes": 0, "mounts": 0, "kept": 0}
+    now = time.time()
+    for runtime in sorted(found):
+        try:
+            info = runtime.stat()
+            recent = now - max(info.st_mtime, info.st_ctime) < grace
+        except FileNotFoundError:
+            recent = False
+        if runtime in live or recent:
+            summary["kept"] += 1
+            continue
+        if dry_run:
+            summary["runtimes"] += 1
+            summary["processes"] += len(by_runtime.get(runtime, []))
+            summary["mounts"] += len(mounts_under(runtime))
+            continue
+        result = remove_runtime(runtime, by_runtime.get(runtime, []), live)
+        summary["runtimes"] += result.removed
+        summary["processes"] += result.processes
+        summary["mounts"] += result.mounts
+    return summary
+
+
+def gc_command(args) -> int:
+    if not (math.isfinite(args.grace) and args.grace >= 0):
+        raise HarnessError("--grace takes a number of seconds, 0 or more")
+    summary = collect_garbage(dry_run=args.dry_run, grace=args.grace)
+    verb = "would remove" if args.dry_run else "removed"
+    emit(
+        summary,
+        f"{verb} {summary['runtimes']} runtimes, {summary['processes']} processes,"
+        f" {summary['mounts']} mounts and {summary['records']} dead records;"
+        f" kept {summary['kept']} runtimes still in use",
+        as_json=args.json,
+    )
+    return 0
+
+
 def env_command(args) -> int:
     session = load_session(args.name or args.session)
     variables = dict(session.env)
@@ -3496,6 +3983,7 @@ SESSION_COMMANDS = {
     "start": start_command,
     "list": list_command,
     "stop": stop_command,
+    "gc": gc_command,
     "env": env_command,
     "exec": exec_command,
 }
