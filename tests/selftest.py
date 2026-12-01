@@ -1818,6 +1818,239 @@ def test_heal_claims_no_repair_it_did_not_make() -> None:
             H.stop_session(session)
 
 
+KEYLOG_FIXTURE = """
+import json
+import sys
+
+import gi
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gtk
+
+LOG = open(sys.argv[1], "a", buffering=1)
+MODIFIERS = [
+    (Gdk.ModifierType.CONTROL_MASK, "ctrl"),
+    (Gdk.ModifierType.SHIFT_MASK, "shift"),
+    (Gdk.ModifierType.ALT_MASK, "alt"),
+    (Gdk.ModifierType.SUPER_MASK, "super"),
+]
+
+
+def on_key(controller, keyval, keycode, state):
+    held = "+".join(name for mask, name in MODIFIERS if state & mask)
+    char = chr(Gdk.keyval_to_unicode(keyval) or 0)
+    event = {"name": Gdk.keyval_name(keyval), "char": char, "code": keycode, "mods": held}
+    LOG.write(json.dumps(event) + "\\n")
+    return True
+
+
+def on_activate(app):
+    window = Gtk.ApplicationWindow(application=app, title="KeyProbe")
+    keys = Gtk.EventControllerKey()
+    # Ahead of every widget, so Tab and Escape are seen before focus handling
+    # or a default action can claim them.
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    keys.connect("key-pressed", on_key)
+    window.add_controller(keys)
+    window.set_child(Gtk.Label(label="Keys"))
+    window.present()
+
+
+app = Gtk.Application(application_id="dev.niriharness.KeyProbe")
+app.connect("activate", on_activate)
+app.run([])
+"""
+
+MODIFIER_KEYS = {
+    "Control_L", "Shift_L", "Alt_L", "Super_L", "ISO_Level3_Shift", "Caps_Lock", "Num_Lock",
+}
+
+# What each chord must deliver, as a physical US keyboard delivers it: the
+# keysym, the X keycode of the key it is on (evdev + 8), and the modifiers held.
+# None for a keycode means the character has no key on a US keyboard, so any
+# key will do as long as an X client can see it.
+CHORDS = [
+    ("Escape", [("Escape", 9, "")]),
+    ("1", [("1", 10, "")]),
+    ("ctrl+shift+1", [("exclam", 10, "ctrl+shift")]),
+    ("ctrl+exclam", [("exclam", 10, "ctrl+shift")]),
+    ("ctrl+1", [("1", 10, "ctrl")]),
+    ("shift+2", [("at", 11, "shift")]),
+    ("exclam", [("exclam", 10, "shift")]),
+    ("!", [("exclam", 10, "shift")]),
+    ("F5", [("F5", 71, "")]),
+    ("f12", [("F12", 96, "")]),
+    ("Tab", [("Tab", 23, "")]),
+    ("Return", [("Return", 36, "")]),
+    ("enter", [("Return", 36, "")]),
+    ("esc", [("Escape", 9, "")]),
+    ("Left", [("Left", 113, "")]),
+    ("Up", [("Up", 111, "")]),
+    ("Right", [("Right", 114, "")]),
+    ("Down", [("Down", 116, "")]),
+    ("alt+Left", [("Left", 113, "alt")]),
+    ("super+F12", [("F12", 96, "super")]),
+    ("ctrl+s", [("s", 39, "ctrl")]),
+    ("ctrl+shift+s", [("S", 39, "ctrl+shift")]),
+    ("shift+slash", [("question", 61, "shift")]),
+    ("ctrl++", [("plus", 21, "ctrl+shift")]),
+    ("ctrl+minus", [("minus", 20, "ctrl")]),
+    ("ctrl+é", [("eacute", None, "ctrl")]),
+    # A letter names its key, as shortcuts are written; capitals take shift.
+    ("ctrl+S", [("s", 39, "ctrl")]),
+    # Keypad digits are reached with NumLock, not lent a spare key.
+    ("KP_1", [("KP_1", 87, "")]),
+    # A lock lasts the command that set it and no longer.
+    ("capslock a", [("A", 38, "")]),
+    ("a", [("a", 38, "")]),
+]
+
+
+def received(log: Path) -> "list[dict]":
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines() if line]
+
+
+def press_and_collect(log: Path, wanted: int, press) -> "list[dict]":
+    """Run `press`, then return the key presses it caused, modifiers apart."""
+    before = len(received(log))
+    press()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        new = received(log)[before:]
+        if sum(event["name"] not in MODIFIER_KEYS for event in new) >= wanted:
+            break
+        time.sleep(0.05)
+    # A little longer, so a stray extra key is caught rather than left for the
+    # next row to trip over.
+    time.sleep(0.15)
+    return received(log)[before:]
+
+
+def matches(event: dict, name: str, code: "int | None", mods: str) -> bool:
+    if code is None:
+        code_ok = 8 < event["code"] <= 255
+    else:
+        code_ok = event["code"] == code
+    return event["name"] == name and code_ok and event["mods"] == mods
+
+
+def test_keys_arrive_as_a_physical_keyboard_sends_them() -> None:
+    """Every key reaches the application on its own key, with its modifiers.
+
+    The injector used to number its keys from evdev 1 in the order it met
+    them, so every chord arrived on the key where a keyboard has Escape. A
+    client reading keysyms saw `1`; one reading physical keys - a browser's
+    KeyboardEvent.code, winit, SDL, a layout-independent shortcut - saw Escape,
+    and ctrl+shift+1 arrived as `1` with shift unconsumed, which no keyboard
+    sends. Checked against a real GTK client's key events, so the assertion
+    covers the whole path through the compositor.
+    """
+    require("niri")
+    require("Xvfb")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+    except (ImportError, ValueError):
+        raise _Skip("python bindings for GTK 4 are not installed") from None
+
+    with tempfile.TemporaryDirectory() as scratch:
+        fixture = Path(scratch) / "keylog.py"
+        fixture.write_text(KEYLOG_FIXTURE)
+        log = Path(scratch) / "keys.jsonl"
+        session = H.start_session(
+            "niri-harness-selftest-keys",
+            f"exec {sys.executable} {fixture} {log}",
+            root=Path(scratch) / "run",
+            portal=None,
+            env_overrides={},
+            timeout=90.0,
+        )
+        try:
+            # The first key a fresh client sees can race its focus; prime it.
+            deadline = time.monotonic() + 10
+            while not received(log) and time.monotonic() < deadline:
+                H.keyboard_key(session, "Escape")
+                time.sleep(0.3)
+            if not received(log):
+                raise _Skip("the client never received a key")
+            # Let a late priming key land before the rows start counting.
+            time.sleep(0.3)
+
+            for chord, wanted in CHORDS:
+                events = press_and_collect(
+                    log, len(wanted), lambda: H.keyboard_key(session, *chord.split(" "))
+                )
+                keys = [event for event in events if event["name"] not in MODIFIER_KEYS]
+                check(
+                    f"key {chord}",
+                    len(keys) == len(wanted)
+                    and all(matches(got, *want) for got, want in zip(keys, wanted)),
+                    f"got {keys}, wanted {wanted}",
+                )
+
+            sequence = ("Tab", "ctrl+shift+1", "Escape")
+            wanted = [("Tab", 23, ""), ("exclam", 10, "ctrl+shift"), ("Escape", 9, "")]
+            events = press_and_collect(log, len(wanted), lambda: H.keyboard_key(session, *sequence))
+            keys = [event for event in events if event["name"] not in MODIFIER_KEYS]
+            check(
+                "several chords arrive in order",
+                len(keys) == len(wanted)
+                and all(matches(got, *want) for got, want in zip(keys, wanted)),
+                f"got {keys}, wanted {wanted}",
+            )
+
+            # A misspelt chord must not leave the chords before it sent, or a
+            # failed command has already changed the application.
+            before = len(received(log))
+            try:
+                H.keyboard_key(session, "Tab", "ctrl+bogus")
+                refused = False
+            except H.HarnessError:
+                refused = True
+            time.sleep(0.3)
+            check("a misspelt chord fails the command and sends nothing",
+                  refused and len(received(log)) == before,
+                  f"refused={refused}, sent {received(log)[before:]}")
+
+            # Modifiers are keys of their own, on their own keys, as a client
+            # that tracks key state rather than modifier masks needs them.
+            events = press_and_collect(log, 1, lambda: H.keyboard_key(session, "ctrl+shift+1"))
+            modifiers = [(e["name"], e["code"]) for e in events if e["name"] in MODIFIER_KEYS]
+            check("ctrl and shift are pressed on their own keys",
+                  modifiers == [("Control_L", 37), ("Shift_L", 50)], str(modifiers))
+
+            # `(` and `<` also sit unshifted on the keypad's paren keys and the
+            # ISO key, which a US keyboard does not have.
+            text = "aZ1!@ ~(<é€"
+            wanted = [
+                ("a", 38, ""), ("Z", 52, "shift"), ("1", 10, ""), ("exclam", 10, "shift"),
+                ("at", 11, "shift"), ("space", 65, ""), ("asciitilde", 49, "shift"),
+                ("parenleft", 18, "shift"), ("less", 59, "shift"),
+                ("eacute", None, ""), ("EuroSign", None, ""),
+            ]
+            events = press_and_collect(log, len(wanted), lambda: H.keyboard_text(session, text))
+            keys = [event for event in events if event["name"] not in MODIFIER_KEYS]
+            check(
+                "typed text arrives on the keys of a US keyboard",
+                len(keys) == len(wanted)
+                and all(matches(got, *want) for got, want in zip(keys, wanted)),
+                f"got {keys}, wanted {wanted}",
+            )
+
+            # More distinct characters than the US layout has spare keys for,
+            # so the injector has to change keymap between characters.
+            accents = "àáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ"
+            events = press_and_collect(log, len(accents), lambda: H.keyboard_text(session, accents))
+            got = "".join(event["char"] for event in events if event["name"] not in MODIFIER_KEYS)
+            check("a long run of non-US characters arrives exactly", got == accents,
+                  f"got {got!r}, wanted {accents!r}")
+        finally:
+            H.stop_session(session)
+
+
 def main() -> int:
     tests = [
         test_shared_options_are_accepted_either_side_of_the_command,
@@ -1844,6 +2077,7 @@ def main() -> int:
         test_a_tree_that_answers_partly_does_not_hide_the_rest_of_the_screen,
         test_a_menu_named_after_its_button_does_not_hide_its_own_items,
         test_heal_claims_no_repair_it_did_not_make,
+        test_keys_arrive_as_a_physical_keyboard_sends_them,
         test_controls_are_never_taken_from_a_window_other_than_the_one_in_hand,
         test_a_tree_that_cannot_be_used_says_so_instead_of_looking_unfurnished,
         test_injectors_refuse_to_run_outside_the_harness,

@@ -2588,7 +2588,7 @@ def click(session: Session, x: int, y: int, *, button: str = "left", double: boo
     pointer(session, *commands)
 
 
-# Text is typed by our own injector rather than by `wtype`. wtype reconnects
+# Keys are sent by our own injector rather than by `wtype`. wtype reconnects
 # and re-uploads a keymap for every invocation, and switches keymaps mid-string
 # as characters demand: against a nested compositor that measured 2.8 seconds
 # per character and hung outright past about twenty characters, whereupon this
@@ -2597,34 +2597,41 @@ def click(session: Session, x: int, y: int, *, button: str = "left", double: boo
 # cost one false defect report against the application under test before it was
 # caught. `vkbd` uploads one keymap and sends every key over one connection.
 #
-# Chords still go through wtype: they are one keystroke, so the per-invocation
-# cost is paid once and its modifier handling is already correct.
+# Chords go through it too. wtype numbers its keys from evdev 1 in the order it
+# meets them, so every chord arrived on the key where a keyboard has Escape: an
+# application reading physical keys saw Escape for `key 1`, and ctrl+shift+1
+# arrived as `1` with shift unconsumed, which no keyboard sends. vkbd presses
+# the keys of a real US keyboard, modifiers included.
 KEYSTROKE_DELAY_MS = 4
 
 
 def keyboard_text(session: Session, text: str) -> None:
     ensure_built()
     run(
-        [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), text],
+        [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), "--", text],
         env=injector_env(session),
         timeout=30 + len(text) * (KEYSTROKE_DELAY_MS / 1000 + 0.01),
     )
 
 
-def keyboard_key(session: Session, chord: str) -> None:
-    """Press one chord such as `ctrl+s`, `ctrl+shift+w`, `Escape`, `F12`."""
-    require_tool("wtype")
-    parts = [part for part in chord.split("+") if part]
-    if not parts:
+# Between chords, so an application can act on one before the next arrives.
+CHORD_GAP_MS = 120
+
+
+def keyboard_key(session: Session, *chords: str) -> None:
+    """Press chords such as `ctrl+s`, `ctrl+shift+w`, `Escape`, `F12`, in order.
+
+    All of them are checked before any is pressed, so a misspelt chord fails
+    the command without the ones before it having been sent.
+    """
+    if not chords or not all(chords):
         raise HarnessError("empty key chord")
-    modifiers, key = parts[:-1], parts[-1]
-    argv: list[str] = []
-    for modifier in modifiers:
-        argv += ["-M", modifier.lower()]
-    argv += ["-k", key]
-    for modifier in reversed(modifiers):
-        argv += ["-m", modifier.lower()]
-    run(["wtype", *argv], env=session.env, timeout=30)
+    ensure_built()
+    run(
+        [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), "-g", str(CHORD_GAP_MS), "-k", *chords],
+        env=injector_env(session),
+        timeout=30 + len(chords) * CHORD_GAP_MS / 1000,
+    )
 
 
 def drag(
@@ -3100,15 +3107,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "key":
-            def press() -> None:
-                for chord in args.chords:
-                    keyboard_key(session, chord)
-                    time.sleep(0.12)
-
             result = act(
                 session,
                 "key " + " ".join(args.chords),
-                press,
+                lambda: keyboard_key(session, *args.chords),
                 shot_name=args.shot,
                 settle=args.settle,
             )

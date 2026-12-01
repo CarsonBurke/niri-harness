@@ -50,7 +50,7 @@ niri-harness replaces that loop with:
 - Linux with [niri](https://github.com/YaLTeR/niri) installed. You do not need
   to be running niri as your desktop.
 - The system Python 3.11+ at `/usr/bin/python3` with [Pillow](https://python-pillow.org/) and NumPy; the script runs that interpreter directly, so a project-local Python from mise or a virtualenv cannot replace it
-- `tesseract`, `grim`, `wtype`, `Xvfb`, and `dbus-run-session` (from dbus)
+- `tesseract`, `grim`, `Xvfb`, and `dbus-run-session` (from dbus)
 - To build: `make`, `curl`, a C compiler, `pkg-config`, `wayland-scanner`, and the
   `wayland-client` and `xkbcommon` development headers
 - Optional: `at-spi2-core` and PyGObject. With them, `observe` reads the
@@ -131,7 +131,7 @@ tree was not used. `--no-text` skips OCR. The frame it looked at is saved as
 | Command | What it does |
 | --- | --- |
 | `click TARGET` | Click. `--double`, `--button right\|middle`, `--stale-ok` to reuse the last `observe` instead of looking again. |
-| `type TEXT` | Type literal text into the focused widget. |
+| `type TEXT` | Type literal text into the focused widget. Tab and a line ending (`\n`, `\r` or `\r\n`) press Tab and Enter; other control characters are refused. |
 | `key CHORD...` | Press chords, e.g. `key ctrl+s`, `key ctrl+shift+w Escape`. |
 | `scroll v\|h NOTCHES` | Scroll; `--at TARGET` moves the pointer there first. |
 | `drag FROM TO` | Press at one target, move to another, release. `--steps`, `--button`. |
@@ -153,6 +153,22 @@ key ctrl+s: no change
 A handful of typed characters in a large window can fall under the noise
 floor, which is why that case gets its own wording. `--json` gives the exact
 `frame_changed_fraction` and `changed`.
+
+Keys are pressed as on a physical US keyboard: each on its own key, with
+modifiers pressed as keys, so an application that reads physical keys sees the
+same thing as one that reads characters. A key in a chord is a keysym name
+(`Escape`, `F5`, `Left`, `exclam`, `KP_1`, matched in any case), a single
+character (`!`, `é`), or one of `ctrl`/`control`, `shift`, `alt`,
+`super`/`logo`/`win`, `altgr`, `capslock`, `enter`, `esc`, `pageup`/`pgup`,
+`pagedown`/`pgdn`, `del` and `ins`. A letter names its key, as shortcuts are
+written, so `ctrl+S` is `ctrl+s`; add `shift` for a capital. A shifted symbol is
+pressed with shift, so `key ctrl+exclam` and `key ctrl+shift+1` send the same
+keys, and a keypad key that needs NumLock gets it. The plus key is `ctrl++` or
+`ctrl+plus`. A lock such as Caps Lock lasts until the end of the `key` command
+that set it. If any chord in a command is invalid, none of them is pressed. A
+character the US layout lacks, in `type` or in a chord, is delivered on a key
+the layout leaves empty: it arrives as that character, but on a key that a US
+keyboard does not have.
 
 ### Targets
 
@@ -283,7 +299,7 @@ bin/niri-harness      the CLI
 share/a11y_probe.py   reads a session's accessibility tree (run as a subprocess)
 share/nested.kdl      nested niri configuration
 src/vptr.c            virtual pointer injector
-src/vkbd.c            virtual keyboard injector for text
+src/vkbd.c            virtual keyboard injector for text and key chords
 protocols/            Wayland protocol XML for the injectors
 tests/                self-test
 ```
