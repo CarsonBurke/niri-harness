@@ -863,8 +863,10 @@ def test_private_document_portals_do_not_replace_each_others_mounts() -> None:
             "XDG_CACHE_HOME": str(root / "cache"),
             "WAYLAND_DISPLAY": str(caller_runtime / "unused-wayland"),
         }
+        private = caller_runtime / f"nh-{label[:4].ljust(4, 'x')}{len(runtimes):04d}"
+        private.mkdir(mode=0o700)
         command = H.private_bus(
-            f"exec {H.shell_quote(sys.executable)} {H.shell_quote(str(script))}", root
+            f"exec {H.shell_quote(sys.executable)} {H.shell_quote(str(script))}", root, private
         )
         proc = subprocess.Popen(
             ["/bin/sh", "-c", command], env=env, start_new_session=True,
@@ -912,7 +914,18 @@ def test_private_document_portals_do_not_replace_each_others_mounts() -> None:
     finally:
         for proc, root in zip(processes, roots):
             stop(proc, root)
-            H.cleanup_runtime(root)
+        # Removal only acts in the desktop's runtime, which here is the
+        # synthetic caller's.
+        desktop = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = str(caller_runtime)
+        try:
+            for runtime in runtimes:
+                H.remove_runtime(runtime)
+        finally:
+            if desktop is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = desktop
         # If an implementation fails to record its runtime, its portal may
         # have mounted under the synthetic caller. Only this test owns it.
         for runtime in {caller_runtime, *runtimes}:
@@ -1242,8 +1255,7 @@ def test_exec_never_reaches_the_callers_desktop() -> None:
         check("the session's display replaces the host's",
               variables.get("WAYLAND_DISPLAY") == session.env["WAYLAND_DISPLAY"],
               repr(variables))
-        leaked = [k for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET",
-                              "DBUS_SESSION_BUS_ADDRESS") if k in variables]
+        leaked = [k for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET") if k in variables]
         check("no other route to the host survives", not leaked, repr(leaked))
         check("unrelated variables are kept", variables.get("HOME") == "/home/me")
 
@@ -1256,6 +1268,38 @@ def test_exec_never_reaches_the_callers_desktop() -> None:
             )
             check("a missing session refuses", result.returncode != 0, result.stderr)
         check("the command never ran", not marker.exists())
+
+        # A record whose compositor has exited is refused the same way.
+        exited = subprocess.Popen(["true"])
+        exited.wait()
+        dead = H.Session(name="niri-harness-selftest-exec-dead", root=Path(tmp),
+                         display="wayland-fake", socket=str(Path(tmp) / "sock"), pid=exited.pid)
+        H.save_session(dead)
+        try:
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "bin" / "niri-harness"), "--session", dead.name,
+                 "exec", "--", "touch", str(marker)],
+                capture_output=True, text=True, timeout=30,
+            )
+        finally:
+            H.session_file(dead.name).unlink(missing_ok=True)
+        check("a session whose compositor has exited refuses",
+              result.returncode != 0 and "not running" in result.stderr, result.stderr)
+        check("and the command never ran there either", not marker.exists())
+
+        private = H.Session(name="fake", root=Path(tmp), display="wayland-fake",
+                            socket=str(Path(tmp) / "sock"), pid=0,
+                            runtime_dir="/run/user/1000/nh-AbCd1234")
+        variables = H.exec_environment(private, {**host, "XDG_RUNTIME_DIR": "/run/user/1000"})
+        check("a private session's runtime replaces the caller's",
+              variables.get("XDG_RUNTIME_DIR") == "/run/user/1000/nh-AbCd1234", repr(variables))
+        check("and its display is reached by absolute path",
+              variables.get("WAYLAND_DISPLAY") == str(Path(tmp) / "wayland-fake"), repr(variables))
+        check("and the caller's bus never stands in for its own",
+              "DBUS_SESSION_BUS_ADDRESS" not in variables, repr(variables))
+        check("a session on the caller's bus keeps the caller's bus address",
+              H.exec_environment(session, host).get("DBUS_SESSION_BUS_ADDRESS")
+              == host["DBUS_SESSION_BUS_ADDRESS"])
 
 
 def test_a_stale_record_never_signals_a_strangers_process_group() -> None:
@@ -2486,6 +2530,120 @@ def test_an_idle_timeout_must_be_a_duration() -> None:
     check("a negative idle timeout is refused before anything starts",
           refused.returncode != 0 and "--idle-timeout" in refused.stderr,
           refused.stderr.strip()[:120])
+    tiny = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "niri-harness"), "start",
+         "--idle-timeout", "0.01", "true"],
+        capture_output=True, text=True, check=False,
+    )
+    check("and so is one short enough to be a busy loop",
+          tiny.returncode != 0 and "at least" in tiny.stderr, tiny.stderr.strip()[:120])
+
+
+def test_a_runtime_proves_its_own_session_is_running() -> None:
+    """`gc` judges a runtime by the lock its compositor holds, which works in
+    any pid namespace, and only ever removes directories the harness made."""
+    previous = os.environ.get("XDG_RUNTIME_DIR")
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as scratch:
+        base = Path(scratch)
+        os.environ["XDG_RUNTIME_DIR"] = str(base)
+        try:
+            held, fd = H.make_private_runtime()
+            check("a new runtime is private to the user",
+                  held.stat().st_mode & 0o777 == 0o700 and H.is_private_runtime(held), str(held))
+            check("and in use while its lock is held", H.runtime_in_use(held))
+            released, other = H.make_private_runtime()
+            os.close(other)
+            check("but not once the lock is let go", not H.runtime_in_use(released))
+            foreign = base / "nh-Foreign1"
+            foreign.mkdir()
+            (foreign / "keep").write_text("someone else's")
+            # The grace period counts from the last change, ctime included,
+            # which cannot be set back.
+            time.sleep(H.GC_MIN_GRACE + 0.5)
+            summary = H.collect_garbage(grace=H.GC_MIN_GRACE)
+            check("gc removes a harness runtime nobody holds", not released.exists(), repr(summary))
+            check("keeps one whose compositor holds it, even unseen", held.exists(), repr(summary))
+            check("and never touches a directory the harness did not make",
+                  (foreign / "keep").exists(), repr(summary))
+            with tempfile.TemporaryDirectory(dir="/var/tmp") as elsewhere:
+                outside = Path(elsewhere) / "nh-Outside1"
+                outside.mkdir()
+                (outside / H.LIVE_MARKER).touch()
+                H.remove_runtime(outside)
+                check("a runtime outside the desktop's runtime is never removed",
+                      outside.exists())
+            os.close(fd)
+        finally:
+            if previous is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = previous
+
+
+def test_a_runtime_used_below_a_compositor_is_live() -> None:
+    """A runtime whose processes descend from a running harness compositor is
+    in use even when no root records it, as when a record was lost."""
+    runtime = Path(H.runtime_base()) / "nh-Desc1234"
+    saved = H.harness_compositors, H.list_sessions, H.process_parent, H.process_runtime
+    parents = {300: 200, 200: 100, 100: 1, 400: 1}
+    H.harness_compositors = lambda: {100: Path("/nonexistent/root")}
+    H.list_sessions = lambda: []
+    H.process_parent = parents.get
+    H.process_runtime = lambda pid: None
+    try:
+        check("a descendant of the compositor keeps its runtime live",
+              runtime in H.live_runtimes({runtime: [300]}))
+        check("an orphan does not", runtime not in H.live_runtimes({runtime: [400]}))
+    finally:
+        H.harness_compositors, H.list_sessions, H.process_parent, H.process_runtime = saved
+
+
+def test_a_root_in_use_is_not_shared() -> None:
+    """Two running sessions in one root would read each other's runtime, bus
+    and lease files, so a start into a root in use is refused before anything
+    is touched."""
+    require("niri")
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        (root / "session.log").write_text("the other session's")
+        saved = H.harness_compositors
+        H.harness_compositors = lambda: {4242: root}
+        try:
+            H.start_session("niri-harness-selftest-shared-root", "true", root=root,
+                            portal=None, env_overrides={}, timeout=5.0)
+            refused = ""
+        except H.HarnessError as error:
+            refused = str(error)
+        finally:
+            H.harness_compositors = saved
+        check("the start is refused", "belongs to a running session" in refused, refused)
+        check("and the other session's files are left alone",
+              (root / "session.log").read_text() == "the other session's")
+
+
+def test_a_secret_is_never_quoted_back() -> None:
+    import io
+
+    class Stdin:
+        def __init__(self, data: bytes) -> None:
+            self.buffer = io.BytesIO(data)
+
+    saved = sys.stdin
+    try:
+        for data, why in ((b"hunter\xff2", "not UTF-8"), (b"hun\0ter2", "NUL")):
+            sys.stdin = Stdin(data)
+            try:
+                H.read_secret_text()
+                message = ""
+            except H.HarnessError as error:
+                message = str(error)
+            check(f"text that is {why} is refused", bool(message), why)
+            check(f"without quoting it ({why})", "hunter" not in message and "ter2" not in message,
+                  message)
+        sys.stdin = Stdin("pässword\n".encode())
+        check("UTF-8 text is read as it is", H.read_secret_text() == "pässword\n")
+    finally:
+        sys.stdin = saved
 
 
 def portal_prerequisites() -> None:
@@ -2824,6 +2982,10 @@ def main() -> int:
         test_the_sweep_never_signals_its_own_caller,
         test_stopping_a_session_strands_no_accessibility_processes,
         test_an_idle_timeout_must_be_a_duration,
+        test_a_runtime_proves_its_own_session_is_running,
+        test_a_runtime_used_below_a_compositor_is_live,
+        test_a_root_in_use_is_not_shared,
+        test_a_secret_is_never_quoted_back,
         test_an_idle_session_stops_drawing_until_it_is_used_again,
         test_an_application_started_with_exec_lets_the_session_sleep,
         test_stopping_a_session_ends_the_services_its_bus_started,

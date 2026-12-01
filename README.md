@@ -97,7 +97,7 @@ exit status and the end of its output. If it keeps running but never maps one,
 | Option | Effect |
 | --- | --- |
 | `--name NAME` | Session name. Defaults to the program's name, with `-2`, `-3`... added if that one is running. |
-| `--root DIR` | Where logs and screenshots go. Defaults to `~/.cache/niri-harness/NAME`, cleared of old logs on each start. |
+| `--root DIR` | Where logs and screenshots go. Defaults to `~/.cache/niri-harness/NAME`, cleared of old logs on each start. A root a running session is using is refused. |
 | `--width PX` | Logical width the app lays out against (default 1600; 320 to 7680 headless). `host` accepts whatever size the backend gives. |
 | `--backend window` | Draw into a visible window on your desktop instead of headless `Xvfb`, so you can watch. |
 | `--host-bus` | Share your D-Bus session instead of getting a private one. This also turns off the accessibility tree, so the session uses OCR only. |
@@ -105,7 +105,7 @@ exit status and the end of its output. If it keeps running but never maps one,
 | `--env K=V` | Set an environment variable for the application. Repeatable. |
 | `--no-window-wait` | Return once the compositor is up, for commands that never open a window. |
 | `--timeout SECONDS` | How long to wait for the window (default 40). |
-| `--idle-timeout SECONDS` | Stop drawing a headless session after this long without a harness command (default 10). `0` keeps it drawing. See [Idle sessions](#idle-sessions). |
+| `--idle-timeout SECONDS` | Stop drawing a headless session after this long without a harness command (default 10, at least 1). `0` keeps it drawing. See [Idle sessions](#idle-sessions). |
 
 `list` shows sessions, whether each is live, asleep or dead, and how much CPU
 each is using right now. `stop [NAME]` tears one down. `env [NAME]` prints
@@ -126,6 +126,12 @@ runs, so an application started this way still lets the session go to sleep.
 Pass `exec --keep-awake` for a command that reads the screen itself and needs
 current frames the whole time.
 
+Everything started through `exec` or from a shell set up with `env` carries the
+session's private runtime, and `stop` and `gc` end it with the session. That
+includes daemons it leaves running, such as a build server or `tmux new -d`, even
+if other work outside the session has come to rely on them. Start shared daemons
+outside the session.
+
 Each private bus gets its own runtime directory, with access restricted to your
 user. Its document portal mounts live there, so stopping a nested session cannot
 remove the host desktop's document mount and prevent Flatpak apps from launching.
@@ -139,13 +145,15 @@ reports its path. A command that runs `stop` from inside the session, through
 `exec`, is not ended along with it.
 
 `gc` cleans up after sessions that are over: dead records, and private runtimes
-no running session uses, with the processes and mounts still in them. A runtime
-counts as in use while the compositor of the session that made it is running,
-whichever state directory that session was started with. Runtimes changed in
-the last minute are left alone, because a session still starting may not have
-recorded its runtime yet; `--grace SECONDS` changes that, down to 5 seconds.
-`gc --dry-run` counts what would go without touching anything. It never touches
-the desktop's own runtime or the services in it.
+no running session uses, with the processes and mounts still in them. Each
+runtime holds a `.niri-harness-live` file that its session's compositor keeps
+locked while it runs. A runtime counts as in use while that lock is held, or
+while the compositor that made it is running, whichever state directory or pid
+namespace that session was started in. `gc` only removes directories holding
+that file, so another tool's `nh-*` directory is never touched. Runtimes
+changed in the last minute are left alone as well; `--grace SECONDS` changes
+that, down to 5 seconds. `gc --dry-run` counts what would go without touching
+anything. It never touches the desktop's own runtime or the services in it.
 
 `--env XDG_RUNTIME_DIR=...` is rejected for private sessions. `--host-bus` keeps
 the desktop's runtime and the inherited bus. A harness command run inside a
@@ -172,7 +180,7 @@ tree was not used. `--no-text` skips OCR. The frame it looked at is saved as
 | --- | --- |
 | `click TARGET` | Click. `--double`, `--button right\|middle`, `--stale-ok` to reuse the last `observe` instead of looking again. |
 | `hover TARGET` | Move the pointer onto a target without clicking, for tooltips and hover states. `--stale-ok`. |
-| `type TEXT` | Type literal text into the focused widget. Tab and a line ending (`\n`, `\r` or `\r\n`) press Tab and Enter; other control characters are refused. |
+| `type TEXT` | Type literal text into the focused widget. Tab and a line ending (`\n`, `\r` or `\r\n`) press Tab and Enter; other control characters are refused. `--stdin` reads the text from stdin instead, and reports only its length, even in errors, for secrets. A trailing newline there presses Enter too, so use `printf %s "$secret"` rather than `echo` unless you want to submit. |
 | `key CHORD...` | Press chords, e.g. `key ctrl+s`, `key ctrl+shift+w Escape`. |
 | `scroll v\|h NOTCHES` | Scroll; `--at TARGET` moves the pointer there first. |
 | `drag FROM TO` | Press at one target, move to another, release. `--steps`, `--button`. |
@@ -208,8 +216,8 @@ keys, and a keypad key that needs NumLock gets it. The plus key is `ctrl++` or
 `ctrl+plus`. A lock such as Caps Lock lasts until the end of the `key` command
 that set it. If any chord in a command is invalid, none of them is pressed. A
 character the US layout lacks, in `type` or in a chord, is delivered on a key
-the layout leaves empty: it arrives as that character, but on a key that a US
-keyboard does not have.
+the layout leaves empty or uses for a media key: it arrives as that character,
+but on a key whose physical code is not a character's.
 
 ### Targets
 

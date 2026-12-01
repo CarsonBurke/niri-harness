@@ -32,9 +32,11 @@ import json
 import math
 import os
 import re
+import secrets
 import select
 import shutil
 import signal
+import string
 import subprocess
 import sys
 import time
@@ -93,6 +95,11 @@ STABLE_MAX_DIFF_FRACTION = 0.002
 # Seconds without a harness command before a headless session stops drawing.
 # See "idle sessions" below for why.
 DEFAULT_IDLE_TIMEOUT = 10.0
+# The shortest idle timeout, and the least time between repeated power-offs of
+# a session that is already asleep. Each is a `niri msg` process, so a timeout
+# of a few milliseconds would be a busy loop on a machine others share.
+MIN_IDLE_TIMEOUT = 1.0
+SLEEP_REPEAT_INTERVAL = 10.0
 
 # The process name a headless session's compositor runs under. Priority
 # daemons such as ananicy-cpp pick out the desktop compositor by its process
@@ -337,6 +344,81 @@ def is_private_runtime(path: Path) -> bool:
     )
 
 
+# Every private runtime the harness makes holds this file, and the session's
+# compositor holds a shared lock on it for as long as it runs. So a runtime
+# proves on its own that it is the harness's, and whether its session is still
+# running - even one in another pid namespace, whose processes no scan of
+# /proc here can see. Bus-activated services never inherit the lock, so one
+# that outlives its compositor does not keep the runtime looking live.
+LIVE_MARKER = ".niri-harness-live"
+
+
+def make_private_runtime() -> tuple[Path, int]:
+    """Make a private runtime and lock it, returning it and the lock.
+
+    The caller hands the descriptor to the compositor and closes its own copy.
+    The name is drawn here rather than by `tempfile`, whose names can contain
+    `_` and so would not match PRIVATE_RUNTIME.
+    """
+    base = runtime_base()
+    alphabet = string.ascii_letters + string.digits
+    for _ in range(100):
+        runtime = base / ("nh-" + "".join(secrets.choice(alphabet) for _ in range(8)))
+        try:
+            runtime.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        try:
+            fd = os.open(runtime / LIVE_MARKER, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        except BaseException:
+            (runtime / LIVE_MARKER).unlink(missing_ok=True)
+            runtime.rmdir()
+            raise
+        return runtime, fd
+    raise HarnessError(f"could not make a private runtime in {base}")
+
+
+def runtime_in_use(runtime: Path) -> bool:
+    """Whether a running compositor still holds the runtime's lock.
+
+    A runtime that cannot be checked counts as in use: the cost of keeping a
+    dead one is a directory, and of removing a live one, a session.
+    """
+    try:
+        fd = os.open(runtime / LIVE_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def hand_to_compositor(fd: int) -> int:
+    """Move the lock to a descriptor below 10 that the compositor inherits.
+
+    The launcher closes it again by number, and a POSIX shell can only name
+    descriptors 0 to 9.
+    """
+    for slot in range(9, 2, -1):
+        try:
+            os.fstat(slot)
+        except OSError:
+            os.dup2(fd, slot, inheritable=True)
+            os.close(fd)
+            return slot
+    os.close(fd)
+    raise HarnessError("no free file descriptor below 10 to hand the compositor its lock")
+
+
 def process_environment(pid: int) -> dict[str, str] | None:
     """The environment `pid` was started with, or None if it cannot be read.
 
@@ -505,13 +587,15 @@ def remove_runtime(
     `pids` and `live` save a caller that has already worked them out a rescan.
     """
     result = RuntimeCleanup()
-    if not is_private_runtime(runtime):
+    # Only where this harness makes runtimes: a damaged record naming some
+    # other `nh-` directory is not one.
+    if not is_private_runtime(runtime) or runtime.parent != runtime_base():
         return result
     if pids is None or live is None:
         by_runtime = runtime_processes()
         pids = by_runtime.get(runtime, [])
         live = live_runtimes(by_runtime)
-    if runtime in live or any(runtime in other.parents for other in live):
+    if runtime in live or any(runtime in other.parents for other in live) or runtime_in_use(runtime):
         print(f"runtime retained at {runtime}: a running session is using it",
               file=sys.stderr)
         return result
@@ -572,14 +656,6 @@ def remove_tree_on_one_filesystem(top: Path) -> None:
     os.rmdir(top)
 
 
-def cleanup_runtime(root: Path) -> RuntimeCleanup:
-    """Remove a stopped session's private runtime and everything still in it."""
-    runtime = application_runtime(root)
-    if runtime is None:
-        return RuntimeCleanup()
-    return remove_runtime(runtime)
-
-
 @dataclass
 class Session:
     name: str
@@ -609,6 +685,9 @@ class Session:
     # Seconds without a harness command after which a headless session stops
     # drawing, or None when it never does. See `sleep_when_idle`.
     idle_timeout: float | None = None
+    # The private runtime, recorded when the session started. Older records
+    # leave it out, and the root's `session.runtime` stands in.
+    runtime_dir: str | None = None
 
     @property
     def env(self) -> dict[str, str]:
@@ -622,7 +701,9 @@ class Session:
 
     @property
     def runtime(self) -> Path | None:
-        """The private application's runtime, recorded before its bus starts."""
+        """The private application's runtime, made before the compositor starts."""
+        if self.runtime_dir:
+            return Path(self.runtime_dir)
         return application_runtime(self.root)
 
     @property
@@ -677,6 +758,7 @@ def save_session(session: Session) -> None:
                 "xvfb_start": session.xvfb_start,
                 "boot": session.boot,
                 "idle_timeout": session.idle_timeout,
+                "runtime_dir": session.runtime_dir,
             },
             indent=2,
         )
@@ -748,6 +830,7 @@ def session_from_record(data: dict) -> Session:
         xvfb_start=data.get("xvfb_start"),
         boot=data.get("boot"),
         idle_timeout=data.get("idle_timeout"),
+        runtime_dir=data.get("runtime_dir"),
     )
 
 
@@ -831,7 +914,7 @@ def a11y_preamble(root: Path) -> str:
     )
 
 
-def private_bus(command: str, root: Path) -> str:
+def private_bus(command: str, root: Path, runtime: Path) -> str:
     """Run the application on a session bus of its own.
 
     Without this the nested session inherits DBUS_SESSION_BUS_ADDRESS verbatim,
@@ -865,15 +948,12 @@ def private_bus(command: str, root: Path) -> str:
     return (
         # Independent buses must not activate document portals against the
         # same runtime/doc mount: a second portal can replace the host mount
-        # and remove it on exit. Allocate before starting the bus so activated
-        # services inherit the private runtime too. Keep the compositor's
-        # socket reachable after changing the runtime used by its clients.
+        # and remove it on exit. The bus starts in the private runtime so the
+        # services it activates inherit it too. Keep the compositor's socket
+        # reachable after changing the runtime used by its clients.
         'case "$WAYLAND_DISPLAY" in /*) ;; '
         '*) export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;; esac\n'
-        'runtime=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/nh-XXXXXXXX") || exit 1\n'
-        f'printf "%s\\n" "$runtime" > {shell_quote(str(root / "session.runtime"))} '
-        '|| { rmdir "$runtime"; exit 1; }\n'
-        'export XDG_RUNTIME_DIR="$runtime"\n'
+        f"export XDG_RUNTIME_DIR={shell_quote(str(runtime))}\n"
         f"exec dbus-run-session -- /bin/sh -c {shell_quote(inner)}"
         f" >>{shell_quote(str(root / 'bus.log'))} 2>&1"
     )
@@ -1141,6 +1221,16 @@ def start_session(
                 f"session {name!r} is already live (pid {previous.pid}); stop it first"
             )
         existing.unlink()
+    # A root holds the session's runtime, bus and lease files, so two running
+    # sessions sharing one would hand each other's out. Records in another
+    # state directory are invisible here, but the compositor's command line
+    # names its root.
+    for other_pid, other_root in harness_compositors().items():
+        if other_root.resolve() == root.resolve():
+            raise HarnessError(
+                f"{root} belongs to a running session (compositor pid {other_pid});"
+                " give another --root or stop that session first"
+            )
 
     root.mkdir(parents=True, exist_ok=True)
     # A root outlives its session, and the default one is reused by every
@@ -1159,12 +1249,54 @@ def start_session(
     status.unlink(missing_ok=True)
     (root / "session.bus").unlink(missing_ok=True)
     (root / "session.runtime").unlink(missing_ok=True)
-    log = root / "session.log"
 
     if portal:
         configure_portal(portal, root, env_overrides)
-    if not host_bus:
-        command = private_bus(command, root)
+    runtime: Path | None = None
+    # The runtime's lock, until the compositor holds it: `launch_session`
+    # closes this copy once the compositor is started and clears the slot.
+    lock: list[int | None] = [None]
+    try:
+        if not host_bus:
+            runtime, fd = make_private_runtime()
+            lock[0] = hand_to_compositor(fd)
+            (root / "session.runtime").write_text(f"{runtime}\n")
+            command = private_bus(command, root, runtime)
+        return launch_session(
+            name, command, root, runtime, lock,
+            env_overrides=env_overrides, expect_window=expect_window, timeout=timeout,
+            width=width, backend=backend, idle_timeout=idle_timeout,
+        )
+    except BaseException:
+        if lock[0] is not None:
+            os.close(lock[0])
+            lock[0] = None
+        if runtime is not None:
+            # Whatever started has been taken down; what it left in the
+            # runtime goes with it.
+            remove_runtime(runtime)
+        raise
+
+
+def launch_session(
+    name: str,
+    command: str,
+    root: Path,
+    runtime: Path | None,
+    lock: list[int | None],
+    *,
+    env_overrides: dict[str, str],
+    expect_window: bool,
+    timeout: float,
+    width: int | None,
+    backend: str,
+    idle_timeout: float | None,
+) -> Session:
+    """The rest of `start_session`, once the root and the runtime are ready."""
+    handshake = root / "session.env"
+    status = root / "session.rc"
+    log = root / "session.log"
+    lock_slot = lock[0]
 
     # The child records the nested environment it inherited. Discovering it any
     # other way means scanning for sockets, which races other nested sessions.
@@ -1175,6 +1307,11 @@ def start_session(
     launcher.write_text(
         "#!/bin/sh\n"
         "# Written by niri-harness. Runs inside the nested compositor.\n"
+        # The runtime's lock is the compositor's alone: anything started from
+        # here, the bus's services included, would keep it held after the
+        # compositor is gone.
+        + (f"exec {lock_slot}<&-\n" if lock_slot is not None else "")
+        +
         # This sizes the compositor's own winit window under the headless
         # backend. Left set, it would be inherited by any winit application in
         # the session and scale that too.
@@ -1252,7 +1389,11 @@ def start_session(
             stdout=sink,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            pass_fds=(lock_slot,) if lock_slot is not None else (),
         )
+    if lock_slot is not None:
+        os.close(lock_slot)
+        lock[0] = None
     pid_start = process_start(proc.pid)
 
     def abandon(message: str) -> HarnessError:
@@ -1273,7 +1414,6 @@ def start_session(
             except subprocess.TimeoutExpired:
                 xvfb.kill()
                 xvfb.wait(timeout=2.0)
-        cleanup_runtime(root)
         return HarnessError(message)
 
     deadline = time.monotonic() + timeout
@@ -1282,13 +1422,7 @@ def start_session(
             text = handshake.read_text()
             display = re.search(r"WAYLAND_DISPLAY=(\S+)", text)
             socket = re.search(r"NIRI_SOCKET=(\S+)", text)
-            if not host_bus and application_runtime(root) is None and status.exists():
-                code = status.read_text().strip() or "?"
-                raise abandon(
-                    f"private session setup exited with status {code}. "
-                    f"{application_output(root)}"
-                )
-            if display and socket and (host_bus or application_runtime(root) is not None):
+            if display and socket:
                 session = Session(
                     name=name,
                     display=display.group(1),
@@ -1304,6 +1438,7 @@ def start_session(
                     idle_timeout=(
                         idle_timeout if backend == "headless" and idle_timeout else None
                     ),
+                    runtime_dir=str(runtime) if runtime else None,
                 )
                 save_session(session)
                 # The handshake proves the compositor is up, not the
@@ -1638,7 +1773,8 @@ def stop_session(session: Session, *, timeout: float = 10.0) -> str:
             session.pid, session.root, session.boot, session.pid_start
         )
         stop_xvfb(session)
-        cleanup_runtime(session.root)
+        if runtime := session.runtime:
+            remove_runtime(runtime)
         session_file(session.name).unlink(missing_ok=True)
 
 
@@ -2021,9 +2157,10 @@ def sleep_when_idle(session: Session) -> None:
     This runs as a small process of its own, started with the session. It
     waits on a pidfd for the compositor, so it ends when the session does and
     never acts on another session that later reuses the name. While the
-    session sleeps, the watcher repeats the power-off once per timeout. That
-    puts the session back to sleep after input that did not come through the
-    harness woke it, for example from a tool run under `env`.
+    session sleeps, the watcher repeats the power-off once per timeout, or per
+    SLEEP_REPEAT_INTERVAL if that is longer. That puts the session back to
+    sleep after input that did not come through the harness woke it, for
+    example from a tool run under `env`.
     """
     timeout = session.idle_timeout
     if not timeout:
@@ -2073,7 +2210,7 @@ def sleep_when_idle(session: Session) -> None:
                     asleep_marker(session).touch()
             finally:
                 os.close(fd)
-            if ended(timeout):
+            if ended(max(timeout, SLEEP_REPEAT_INTERVAL)):
                 return
     finally:
         os.close(pidfd)
@@ -3265,10 +3402,27 @@ def click(session: Session, x: int, y: int, *, button: str = "left", double: boo
 KEYSTROKE_DELAY_MS = 4
 
 
-def keyboard_text(session: Session, text: str) -> None:
+def read_secret_text() -> str:
+    """Text for `type --stdin`, refused without quoting any of it.
+
+    The point of reading stdin is that the text appears nowhere else, so an
+    error must not repeat it either: not a decoding traceback that shows the
+    bytes, and not the character that could not be typed.
+    """
+    data = sys.stdin.buffer.read()
+    if b"\0" in data:
+        raise HarnessError("the text on stdin contains a NUL byte, which cannot be typed")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HarnessError("the text on stdin is not UTF-8") from None
+
+
+def keyboard_text(session: Session, text: str, *, secret: bool = False) -> None:
+    """Type `text`. A `secret` is never quoted back in an error."""
     ensure_built()
     run(
-        [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), "--", "-"],
+        [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), *(["-q"] if secret else []), "--", "-"],
         env=injector_env(session),
         stdin=text.encode(),
         timeout=30 + len(text) * (KEYSTROKE_DELAY_MS / 1000 + 0.01),
@@ -3848,12 +4002,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "type":
             if args.stdin == (args.text is not None):
                 parser.error("type takes either text or --stdin")
-            text = sys.stdin.read() if args.stdin else args.text
+            text = read_secret_text() if args.stdin else args.text
             label = f"type {len(text)} characters from stdin" if args.stdin else f"type {text!r}"
             result = act(
                 session,
                 label,
-                lambda: keyboard_text(session, text),
+                lambda: keyboard_text(session, text, secret=args.stdin),
                 shot_name=args.shot,
                 settle=args.settle,
             )
@@ -4061,9 +4215,12 @@ def start_command(args) -> int:
         if not args.width.strip().isdigit():
             raise HarnessError(f"bad --width {args.width!r}; expected pixels or 'host'")
         width = int(args.width)
-    if not math.isfinite(args.idle_timeout) or args.idle_timeout < 0:
+    if not math.isfinite(args.idle_timeout) or args.idle_timeout < 0 or (
+        0 < args.idle_timeout < MIN_IDLE_TIMEOUT
+    ):
         raise HarnessError(
-            f"bad --idle-timeout {args.idle_timeout:g}; give seconds, or 0 to keep drawing"
+            f"bad --idle-timeout {args.idle_timeout:g}; give at least"
+            f" {MIN_IDLE_TIMEOUT:g} seconds, or 0 to keep drawing"
         )
     root = Path(args.root).expanduser().resolve() if args.root else DEFAULT_ROOTS / name
     # Run where the caller is, so `start ./target/debug/app` means what it
@@ -4249,10 +4406,15 @@ def collect_garbage(*, dry_run: bool = False, grace: float = GC_GRACE) -> dict:
             if not dry_run:
                 stop_session(session)
     base = runtime_base()
-    # Runtimes whose directory has already gone still count: their services
-    # can outlive it.
+    # Only directories holding the harness's marker are its own: another
+    # tool's `nh-` directory is never touched. Runtimes whose directory has
+    # already gone still count, since their services can outlive it.
     by_runtime = runtime_processes()
-    found = {path for path in base.glob("nh-*") if path.is_dir() and is_private_runtime(path)}
+    found = {
+        path for path in base.glob("nh-*")
+        if path.is_dir() and not path.is_symlink() and is_private_runtime(path)
+        and (path / LIVE_MARKER).is_file()
+    }
     found.update(runtime for runtime in by_runtime if runtime.parent == base)
     live = live_runtimes(by_runtime)
     summary = {"records": records, "runtimes": 0, "processes": 0, "mounts": 0, "kept": 0}
@@ -4263,7 +4425,7 @@ def collect_garbage(*, dry_run: bool = False, grace: float = GC_GRACE) -> dict:
             recent = now - max(info.st_mtime, info.st_ctime) < grace
         except FileNotFoundError:
             recent = False
-        if runtime in live or recent:
+        if runtime in live or recent or runtime_in_use(runtime):
             summary["kept"] += 1
             continue
         if dry_run:
@@ -4303,19 +4465,28 @@ def env_command(args) -> int:
     return 0
 
 
-# Variables through which a client would reach the caller's own desktop. A
-# command run for a session must find none of them, so that nothing it does
-# falls back to the host when the session's own value is missing.
+# Variables through which a client would reach the caller's own desktop: its
+# display, its compositor's IPC, its accessibility bus and its activation
+# tokens. A command run for a session must find none of them, so that nothing
+# it does falls back to the host when the session's own value is missing.
 HOST_DISPLAY_VARIABLES = (
     "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "NIRI_SOCKET", "DISPLAY", "XAUTHORITY",
-    "DBUS_SESSION_BUS_ADDRESS",
+    "SWAYSOCK", "I3SOCK", "HYPRLAND_INSTANCE_SIGNATURE", "AT_SPI_BUS_ADDRESS",
+    "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID",
 )
 
 
 def exec_environment(session: Session, base: dict[str, str]) -> dict[str, str]:
     """The caller's environment with every route to its desktop replaced by
-    the session's own."""
+    the session's own.
+
+    A `--host-bus` session, the only kind without a private runtime, shares
+    the caller's bus, so the caller's address is kept for it, whatever that
+    address is. Any other session's is its own or none.
+    """
     variables = {k: v for k, v in base.items() if k not in HOST_DISPLAY_VARIABLES}
+    if session.runtime is not None:
+        variables.pop("DBUS_SESSION_BUS_ADDRESS", None)
     variables.update(session.env)
     if session.bus:
         variables["DBUS_SESSION_BUS_ADDRESS"] = session.bus
