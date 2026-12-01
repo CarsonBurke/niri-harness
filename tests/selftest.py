@@ -141,6 +141,13 @@ def test_start_takes_the_program_and_its_arguments_verbatim() -> None:
           args.argv == ["./app", "--name", "-x"], str(args.argv))
 
 
+def test_hover_resolves_a_target_like_click() -> None:
+    args = H.build_parser().parse_args(["hover", "Save", "--stale-ok", "--window", "app"])
+    check("hover takes a target", args.target == "Save", str(args))
+    check("and the options click has",
+          args.stale_ok and args.window == "app" and args.settle == 0.4, str(args))
+
+
 def test_a_session_is_named_after_its_program() -> None:
     live = {"my-app", "my-app-2"}
 
@@ -2055,6 +2062,7 @@ def main() -> int:
     tests = [
         test_shared_options_are_accepted_either_side_of_the_command,
         test_start_takes_the_program_and_its_arguments_verbatim,
+        test_hover_resolves_a_target_like_click,
         test_a_session_is_named_after_its_program,
         test_an_action_reports_in_one_line,
         test_an_observation_leads_with_the_window_and_nothing_else,

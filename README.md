@@ -131,6 +131,7 @@ tree was not used. `--no-text` skips OCR. The frame it looked at is saved as
 | Command | What it does |
 | --- | --- |
 | `click TARGET` | Click. `--double`, `--button right\|middle`, `--stale-ok` to reuse the last `observe` instead of looking again. |
+| `hover TARGET` | Move the pointer onto a target without clicking, for tooltips and hover states. `--stale-ok`. |
 | `type TEXT` | Type literal text into the focused widget. Tab and a line ending (`\n`, `\r` or `\r\n`) press Tab and Enter; other control characters are refused. |
 | `key CHORD...` | Press chords, e.g. `key ctrl+s`, `key ctrl+shift+w Escape`. |
 | `scroll v\|h NOTCHES` | Scroll; `--at TARGET` moves the pointer there first. |
@@ -140,7 +141,7 @@ tree was not used. `--no-text` skips OCR. The frame it looked at is saved as
 | `heal` | Close an open Overview, focus and maximise the window, and report what it repaired. Also runs before every action. |
 | `logs` | Show the end of the application's output. `--lines`. |
 
-`click`, `type`, `key`, `scroll` and `drag` accept `--settle SECONDS` to wait
+`click`, `hover`, `type`, `key`, `scroll` and `drag` accept `--settle SECONDS` to wait
 for the UI to settle and `--shot NAME` to keep the resulting frame. Each prints
 one line: what it did and how much of the frame changed.
 

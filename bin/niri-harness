@@ -2608,8 +2608,9 @@ KEYSTROKE_DELAY_MS = 4
 def keyboard_text(session: Session, text: str) -> None:
     ensure_built()
     run(
-        [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), "--", text],
+        [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), "--", "-"],
         env=injector_env(session),
+        stdin=text.encode(),
         timeout=30 + len(text) * (KEYSTROKE_DELAY_MS / 1000 + 0.01),
     )
 
@@ -2994,8 +2995,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="resolve against the last observation instead of a fresh one",
     )
 
+    hover_cmd = command(
+        "hover", "move the pointer to a ref, a visible label, or X,Y without clicking", *acting
+    )
+    hover_cmd.add_argument("target")
+    hover_cmd.add_argument("--shot")
+    hover_cmd.add_argument("--settle", type=float, default=0.4)
+    hover_cmd.add_argument(
+        "--stale-ok",
+        action="store_true",
+        help="resolve against the last observation instead of a fresh one",
+    )
+
     type_cmd = command("type", "type literal text into the focused surface", *acting)
-    type_cmd.add_argument("text")
+    type_cmd.add_argument("text", nargs="?")
+    type_cmd.add_argument(
+        "--stdin",
+        action="store_true",
+        help="read the text from stdin and report only its length, for secrets",
+    )
     type_cmd.add_argument("--shot")
     type_cmd.add_argument("--settle", type=float, default=0.3)
 
@@ -3095,11 +3113,33 @@ def main(argv: list[str] | None = None) -> int:
             emit(result, describe_change(result), as_json=args.json)
             return 0
 
-        if args.command == "type":
+        if args.command == "hover":
+            x, y, label = resolve_target(
+                session,
+                args.target,
+                fresh=not args.stale_ok,
+                window_match=args.window,
+                prefer=args.observer,
+            )
             result = act(
                 session,
-                f"type {args.text!r}",
-                lambda: keyboard_text(session, args.text),
+                f"hover {label} at {x},{y}",
+                lambda: move_pointer(session, x, y),
+                shot_name=args.shot,
+                settle=args.settle,
+            )
+            emit(result, describe_change(result), as_json=args.json)
+            return 0
+
+        if args.command == "type":
+            if args.stdin == (args.text is not None):
+                parser.error("type takes either text or --stdin")
+            text = sys.stdin.read() if args.stdin else args.text
+            label = f"type {len(text)} characters from stdin" if args.stdin else f"type {text!r}"
+            result = act(
+                session,
+                label,
+                lambda: keyboard_text(session, text),
                 shot_name=args.shot,
                 settle=args.settle,
             )

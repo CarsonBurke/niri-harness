@@ -674,9 +674,33 @@ static int parse_text(const char *text, struct unit **units_out, size_t *count_o
   return 0;
 }
 
+// "-" reads the text from stdin, which keeps secrets out of the process list.
+static char *read_stdin_text(void) {
+  size_t cap = 256, len = 0;
+  char *buf = malloc(cap);
+  if (!buf) {
+    return NULL;
+  }
+  size_t got;
+  while ((got = fread(buf + len, 1, cap - len - 1, stdin)) > 0) {
+    len += got;
+    if (len + 1 == cap) {
+      char *grown = realloc(buf, cap * 2);
+      if (!grown) {
+        free(buf);
+        return NULL;
+      }
+      buf = grown;
+      cap *= 2;
+    }
+  }
+  buf[len] = '\0';
+  return buf;
+}
+
 static int usage(void) {
   fprintf(stderr,
-          "usage: vkbd [-d MS] [--] TEXT\n"
+          "usage: vkbd [-d MS] [--] TEXT|-\n"
           "       vkbd [-d MS] [-g MS] -k CHORD...\n");
   return 2;
 }
@@ -748,7 +772,8 @@ int main(int argc, char **argv) {
       }
     }
   } else {
-    if (parse_text(argv[argi], &units, &unit_count) < 0) {
+    char *text = strcmp(argv[argi], "-") ? argv[argi] : read_stdin_text();
+    if (!text || parse_text(text, &units, &unit_count) < 0) {
       return 1;
     }
   }
