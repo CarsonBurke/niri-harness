@@ -1082,6 +1082,38 @@ def test_injectors_refuse_to_run_outside_the_harness() -> None:
           repr({k: env.get(k) for k in ("WAYLAND_DISPLAY", "NIRI_HARNESS_INJECT_DISPLAY")}))
 
 
+def test_exec_never_reaches_the_callers_desktop() -> None:
+    """A helper run for a session must not fall back to the caller's own
+    desktop: a missing or dead session refuses to run the command at all, and
+    a live one replaces every host display variable rather than adding to it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        session = H.Session(name="fake", root=Path(tmp), display="wayland-fake",
+                            socket=str(Path(tmp) / "sock"), pid=0)
+        host = {"WAYLAND_DISPLAY": "wayland-1", "NIRI_SOCKET": "/run/host.sock",
+                "DISPLAY": ":0", "XAUTHORITY": "/home/x", "WAYLAND_SOCKET": "3",
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/host-bus", "HOME": "/home/me"}
+        variables = H.exec_environment(session, host)
+        check("the session's compositor replaces the host's",
+              variables.get("NIRI_SOCKET") == session.socket, repr(variables))
+        check("the session's display replaces the host's",
+              variables.get("WAYLAND_DISPLAY") == session.env["WAYLAND_DISPLAY"],
+              repr(variables))
+        leaked = [k for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET",
+                              "DBUS_SESSION_BUS_ADDRESS") if k in variables]
+        check("no other route to the host survives", not leaked, repr(leaked))
+        check("unrelated variables are kept", variables.get("HOME") == "/home/me")
+
+        marker = Path(tmp) / "ran"
+        for name in ("niri-harness-selftest-missing",):
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "bin" / "niri-harness"), "--session", name, "exec", "--",
+                 "touch", str(marker)],
+                capture_output=True, text=True, timeout=30,
+            )
+            check("a missing session refuses", result.returncode != 0, result.stderr)
+        check("the command never ran", not marker.exists())
+
+
 def test_a_stale_record_never_signals_a_strangers_process_group() -> None:
     """Session records outlive crashes, and a reboot renumbers every process.
 
@@ -2132,6 +2164,7 @@ def main() -> int:
         test_controls_are_never_taken_from_a_window_other_than_the_one_in_hand,
         test_a_tree_that_cannot_be_used_says_so_instead_of_looking_unfurnished,
         test_injectors_refuse_to_run_outside_the_harness,
+        test_exec_never_reaches_the_callers_desktop,
         test_a_stale_record_never_signals_a_strangers_process_group,
         test_the_sweep_never_signals_its_own_caller,
         test_stopping_a_session_strands_no_accessibility_processes,

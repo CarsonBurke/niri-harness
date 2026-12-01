@@ -3009,6 +3009,12 @@ def build_parser() -> argparse.ArgumentParser:
     env_cmd = command("env", "print a session's nested environment", "--session")
     env_cmd.add_argument("name", nargs="?")
 
+    exec_cmd = command(
+        "exec", "run a command in a live session's environment, never the host's",
+        "--session", usage="%(prog)s [--session NAME] -- PROGRAM [ARG...]",
+    )
+    exec_cmd.add_argument("program", nargs=argparse.REMAINDER)
+
     observe_cmd = command("observe", "window geometry plus located text", *acting)
     observe_cmd.add_argument("--no-text", action="store_true", help="skip OCR")
 
@@ -3455,11 +3461,43 @@ def env_command(args) -> int:
     return 0
 
 
+# Variables through which a client would reach the caller's own desktop. A
+# command run for a session must find none of them, so that nothing it does
+# falls back to the host when the session's own value is missing.
+HOST_DISPLAY_VARIABLES = (
+    "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "NIRI_SOCKET", "DISPLAY", "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+)
+
+
+def exec_environment(session: Session, base: dict[str, str]) -> dict[str, str]:
+    """The caller's environment with every route to its desktop replaced by
+    the session's own."""
+    variables = {k: v for k, v in base.items() if k not in HOST_DISPLAY_VARIABLES}
+    variables.update(session.env)
+    if session.bus:
+        variables["DBUS_SESSION_BUS_ADDRESS"] = session.bus
+    return variables
+
+
+def exec_command(args) -> int:
+    session = load_session(args.session)
+    if not session.alive():
+        raise HarnessError(f"session {session.name!r} is not running")
+    program = args.program[1:] if args.program[:1] == ["--"] else args.program
+    if not program:
+        raise HarnessError("give a command to run, e.g. exec -- niri msg windows")
+    if not shutil.which(program[0], path=exec_environment(session, dict(os.environ)).get("PATH")):
+        raise HarnessError(f"{program[0]!r} is not a command that can be run")
+    os.execvpe(program[0], program, exec_environment(session, dict(os.environ)))
+
+
 SESSION_COMMANDS = {
     "start": start_command,
     "list": list_command,
     "stop": stop_command,
     "env": env_command,
+    "exec": exec_command,
 }
 
 

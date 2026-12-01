@@ -112,6 +112,12 @@ exit status and the end of its output. If it keeps running but never maps one,
 `eval "$(niri-harness env)"`. Like every other command, these pick the only
 running session when you do not name one.
 
+For scripts, prefer `niri-harness --session NAME exec -- COMMAND [ARG...]`. It
+refuses to run anything unless that session is live, and it removes the
+caller's own `WAYLAND_DISPLAY`, `NIRI_SOCKET`, `DISPLAY`, `XAUTHORITY` and bus
+address instead of layering the session's on top. So a helper whose session
+failed to start fails too, instead of acting on your desktop.
+
 ### 2. Look
 
 ```console
