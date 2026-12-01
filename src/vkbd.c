@@ -167,7 +167,23 @@ static uint32_t next_codepoint(const unsigned char **cursor) {
   return value;
 }
 
+// Refuse unless niri-harness started us for its own nested display. Run by
+// hand, an injector would type into whatever WAYLAND_DISPLAY the shell
+// inherited, which is often the user's real desktop.
+static void require_harness_target(const char *prog) {
+  const char *want = getenv("NIRI_HARNESS_INJECT_DISPLAY");
+  const char *have = getenv("WAYLAND_DISPLAY");
+  if (!want || !*want || !have || strcmp(want, have) != 0) {
+    fprintf(stderr,
+            "%s: refusing to inject input outside niri-harness; run it through "
+            "`niri-harness --session NAME key|type|click`\n",
+            prog);
+    exit(2);
+  }
+}
+
 int main(int argc, char **argv) {
+  require_harness_target("vkbd");
   unsigned delay_ms = DEFAULT_KEY_DELAY_MS;
   int argi = 1;
   while (argi < argc && !strcmp(argv[argi], "-d")) {

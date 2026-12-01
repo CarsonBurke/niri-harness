@@ -154,7 +154,24 @@ static void do_cmd(int argc, char **argv) {
   wl_display_flush(dpy);
 }
 
+
+// Refuse unless niri-harness started us for its own nested display. Run by
+// hand, an injector would type into whatever WAYLAND_DISPLAY the shell
+// inherited, which is often the user's real desktop.
+static void require_harness_target(const char *prog) {
+  const char *want = getenv("NIRI_HARNESS_INJECT_DISPLAY");
+  const char *have = getenv("WAYLAND_DISPLAY");
+  if (!want || !*want || !have || strcmp(want, have) != 0) {
+    fprintf(stderr,
+            "%s: refusing to inject input outside niri-harness; run it through "
+            "`niri-harness --session NAME key|type|click`\n",
+            prog);
+    exit(2);
+  }
+}
+
 int main(int argc, char **argv) {
+  require_harness_target("vptr");
   dpy = wl_display_connect(NULL);
   if (!dpy) { fprintf(stderr, "no wayland display\n"); return 1; }
   struct wl_registry *reg = wl_display_get_registry(dpy);

@@ -2558,9 +2558,21 @@ def pointer_point(session: Session, x: int, y: int) -> tuple[int, int]:
     return round(x / scale), round(y / scale)
 
 
+def injector_env(session: Session) -> dict[str, str]:
+    """The environment for vptr and vkbd, which refuse to run without the marker.
+
+    Run by hand, an injector would connect to whatever WAYLAND_DISPLAY a shell
+    inherited, which is often the user's real desktop. The marker names the
+    nested display the harness chose, so only harness calls can inject.
+    """
+    env = dict(session.env)
+    env["NIRI_HARNESS_INJECT_DISPLAY"] = env.get("WAYLAND_DISPLAY", "")
+    return env
+
+
 def pointer(session: Session, *args: str) -> None:
     ensure_built()
-    run([str(VPTR), *args], env=session.env, timeout=30)
+    run([str(VPTR), *args], env=injector_env(session), timeout=30)
 
 
 def move_pointer(session: Session, x: int, y: int) -> None:
@@ -2594,7 +2606,7 @@ def keyboard_text(session: Session, text: str) -> None:
     ensure_built()
     run(
         [str(VKBD), "-d", str(KEYSTROKE_DELAY_MS), text],
-        env=session.env,
+        env=injector_env(session),
         timeout=30 + len(text) * (KEYSTROKE_DELAY_MS / 1000 + 0.01),
     )
 

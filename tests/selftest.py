@@ -1008,6 +1008,32 @@ def alive(pids: "list[int]") -> "list[int]":
     return [pid for pid in pids if process_state(pid) not in (None, "Z")]
 
 
+def test_injectors_refuse_to_run_outside_the_harness() -> None:
+    """vkbd and vptr run by hand must not type or click into whatever display
+    the shell inherited, which is often the user's real desktop. They refuse
+    unless the harness's marker names the display they would connect to."""
+    H.ensure_built()
+    fake = {k: v for k, v in os.environ.items() if k != "NIRI_HARNESS_INJECT_DISPLAY"}
+    fake["WAYLAND_DISPLAY"] = "niri-harness-selftest-no-such-display"
+    cases = {
+        "no marker": fake,
+        "a marker for another display": {**fake, "NIRI_HARNESS_INJECT_DISPLAY": "wayland-other"},
+    }
+    for program, args in ((H.VKBD, ["-k", "plus"]), (H.VPTR, ["a", "1", "1"])):
+        for label, env in cases.items():
+            result = subprocess.run([str(program), *args], env=env, capture_output=True,
+                                    text=True, timeout=10)
+            check(f"{program.name} refuses with {label}",
+                  result.returncode == 2 and "refusing to inject" in result.stderr,
+                  f"{result.returncode} {result.stderr!r}")
+    session = H.Session(name="fake", root=Path("/nonexistent"), display="wayland-fake",
+                        socket="/nonexistent/sock", pid=0)
+    env = H.injector_env(session)
+    check("harness calls carry a marker for the session's own display",
+          env.get("NIRI_HARNESS_INJECT_DISPLAY") == env.get("WAYLAND_DISPLAY") == session.env["WAYLAND_DISPLAY"],
+          repr({k: env.get(k) for k in ("WAYLAND_DISPLAY", "NIRI_HARNESS_INJECT_DISPLAY")}))
+
+
 def test_a_stale_record_never_signals_a_strangers_process_group() -> None:
     """Session records outlive crashes, and a reboot renumbers every process.
 
@@ -1820,6 +1846,7 @@ def main() -> int:
         test_heal_claims_no_repair_it_did_not_make,
         test_controls_are_never_taken_from_a_window_other_than_the_one_in_hand,
         test_a_tree_that_cannot_be_used_says_so_instead_of_looking_unfurnished,
+        test_injectors_refuse_to_run_outside_the_harness,
         test_a_stale_record_never_signals_a_strangers_process_group,
         test_the_sweep_never_signals_its_own_caller,
         test_stopping_a_session_strands_no_accessibility_processes,
