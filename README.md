@@ -65,11 +65,14 @@ niri-harness replaces that loop with:
 $ make                                 # build the input injectors, fetch the OCR model
 $ make check                           # run the self-test
 $ make PREFIX="$HOME/.local" install   # or leave PREFIX at /usr/local
+$ make PREFIX="$HOME/.local" link      # or run from this checkout instead of a copy
 $ niri-harness --help
 ```
 
 `make install` puts `niri-harness` in `$PREFIX/bin` and its runtime files in
-`$PREFIX/lib/niri-harness`. `DESTDIR` works for package staging. If you run
+`$PREFIX/lib/niri-harness`. `DESTDIR` works for package staging. `make link`
+instead links `$PREFIX/bin/niri-harness` to this checkout, so an edit here takes
+effect at once. If you run
 `bin/niri-harness` from a checkout, it calls `make` itself the first time it
 needs a build artifact.
 

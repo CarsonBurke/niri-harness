@@ -26,7 +26,7 @@ TESSDATA := $(TESSDATA_DIR)/eng.traineddata
 TESSCONFIG := $(TESSDATA_DIR)/configs/tsv
 TESSDATA_URL := https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata
 
-.PHONY: all install clean check
+.PHONY: all install link clean check
 
 all: $(BUILD)/vptr $(BUILD)/vkbd $(TESSDATA) $(TESSCONFIG)
 
@@ -40,6 +40,12 @@ install: all
 	$(INSTALL) -Dm644 $(TESSCONFIG) $(RUNTIME_DIR)/share/tessdata/configs/tsv
 	$(INSTALL) -d $(BIN_DIR)
 	ln -sfn ../lib/niri-harness/bin/niri-harness $(BIN_DIR)/niri-harness
+
+# Run straight from this checkout instead of a copy, so an edit here is the
+# installed version as soon as it is saved.
+link: all
+	$(INSTALL) -d $(BIN_DIR)
+	ln -sfn $(CURDIR)/bin/niri-harness $(BIN_DIR)/niri-harness
 
 $(TESSDATA):
 	@mkdir -p $(dir $@)
