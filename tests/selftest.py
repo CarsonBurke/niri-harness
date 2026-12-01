@@ -148,6 +148,33 @@ def test_hover_resolves_a_target_like_click() -> None:
           args.stale_ok and args.window == "app" and args.settle == 0.4, str(args))
 
 
+def test_focus_is_returned_only_while_the_session_holds_it() -> None:
+    """A window session maps on the host, which may focus it; that focus is
+    given back. Focus the caller moved elsewhere while the session started is
+    theirs, and taking it back would be the interruption this exists to undo."""
+    sent: list[list[str]] = []
+    focused: dict | None = None
+    original_focused, original_run = H.host_focused, H.run
+    H.host_focused = lambda: focused
+    H.run = lambda argv, **kwargs: sent.append(argv) or subprocess.CompletedProcess(argv, 0)
+    try:
+        focused = {"id": 9, "pid": 4242}
+        check("focus taken by the session is returned",
+              H.restore_host_focus(7, 4242) is not None and sent
+              and sent[-1][-1] == "7", str(sent))
+        sent.clear()
+        focused = {"id": 8, "pid": 1}
+        check("focus the caller moved is left alone",
+              H.restore_host_focus(7, 4242) is None and not sent, str(sent))
+        focused = None
+        check("nothing focused is left alone",
+              H.restore_host_focus(7, 4242) is None and not sent, str(sent))
+        check("no previous window is left alone",
+              H.restore_host_focus(None, 4242) is None and not sent, str(sent))
+    finally:
+        H.host_focused, H.run = original_focused, original_run
+
+
 def test_a_session_is_named_after_its_program() -> None:
     live = {"my-app", "my-app-2"}
 
@@ -2063,6 +2090,7 @@ def main() -> int:
         test_shared_options_are_accepted_either_side_of_the_command,
         test_start_takes_the_program_and_its_arguments_verbatim,
         test_hover_resolves_a_target_like_click,
+        test_focus_is_returned_only_while_the_session_holds_it,
         test_a_session_is_named_after_its_program,
         test_an_action_reports_in_one_line,
         test_an_observation_leads_with_the_window_and_nothing_else,

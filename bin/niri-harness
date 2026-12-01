@@ -194,31 +194,44 @@ def await_application(session: Session, status: Path, deadline: float) -> None:
 
 
 
-def host_focused_window() -> int | None:
-    """The host's focused window, so a run can put focus back where it was."""
+def host_focused() -> dict | None:
+    """The host's focused window record, or None when nothing has focus."""
     try:
         payload = json.loads(run(["niri", "msg", "-j", "windows"], timeout=10).stdout)
     except (HarnessError, json.JSONDecodeError):
         return None
     for window in payload or []:
         if window.get("is_focused"):
-            return int(window["id"])
+            return window
     return None
 
 
-def restore_host_focus(window_id: int | None) -> str | None:
-    """Hand focus back to whatever the caller was using.
+def host_focused_window() -> int | None:
+    """The host's focused window, so a run can put focus back where it was."""
+    window = host_focused()
+    return int(window["id"]) if window else None
 
-    Starting a session unavoidably maps a window on the host, and the host
-    focuses new windows. Putting focus back is what makes a run something you
-    can start and then ignore, rather than something that interrupts you.
+
+def restore_host_focus(window_id: int | None, compositor_pid: int) -> str | None:
+    """Hand focus back to whatever the caller was using, if the session took it.
+
+    Starting a session maps a window on the host, and the host focuses new
+    windows unless a rule tells it not to. Putting focus back is what makes a
+    run something you can start and then ignore, rather than something that
+    interrupts you. But focus is only ours to give back while the session's own
+    window holds it: if the caller moved on while the session started, the
+    window they chose is focused, and pulling them back to the one they left
+    would be the very interruption this exists to undo.
     """
     if window_id is None:
         return None
-    if host_focused_window() == window_id:
+    focused = host_focused()
+    if focused is None or focused.get("pid") != compositor_pid:
         return None
-    run(["niri", "msg", "action", "focus-window", "--id", str(window_id)],
-        check=False, timeout=10)
+    returned = run(["niri", "msg", "action", "focus-window", "--id", str(window_id)],
+                   check=False, timeout=10)
+    if returned.returncode != 0:
+        return None
     return f"focus returned to host window {window_id}"
 
 
@@ -932,7 +945,7 @@ def start_session(
                 # harness's, not the caller's. Give it back - and do it whether
                 # or not the application was waited for, because the window
                 # that took the focus is the compositor's own.
-                returned = restore_host_focus(previous_focus)
+                returned = restore_host_focus(previous_focus, proc.pid)
                 if returned:
                     session.fit = f"{session.fit + '; ' if session.fit else ''}{returned}"
                 return session
