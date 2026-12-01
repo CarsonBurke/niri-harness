@@ -49,8 +49,8 @@ niri-harness replaces that loop with:
 
 - Linux with [niri](https://github.com/YaLTeR/niri) installed. You do not need
   to be running niri as your desktop.
-- Python 3.11+ with [Pillow](https://python-pillow.org/) and NumPy
-- `tesseract`, `grim`, `wtype`, `Xvfb`, and `dbus-run-session` (from dbus)
+- The system Python 3.11+ at `/usr/bin/python3` with [Pillow](https://python-pillow.org/) and NumPy; the script runs that interpreter directly, so a project-local Python from mise or a virtualenv cannot replace it
+- `tesseract`, `grim`, `Xvfb`, and `dbus-run-session` (from dbus)
 - To build: `make`, `curl`, a C compiler, `pkg-config`, `wayland-scanner`, and the
   `wayland-client` and `xkbcommon` development headers
 - Optional: `at-spi2-core` and PyGObject. With them, `observe` reads the
@@ -65,11 +65,14 @@ niri-harness replaces that loop with:
 $ make                                 # build the input injectors, fetch the OCR model
 $ make check                           # run the self-test
 $ make PREFIX="$HOME/.local" install   # or leave PREFIX at /usr/local
+$ make PREFIX="$HOME/.local" link      # or run from this checkout instead of a copy
 $ niri-harness --help
 ```
 
 `make install` puts `niri-harness` in `$PREFIX/bin` and its runtime files in
-`$PREFIX/lib/niri-harness`. `DESTDIR` works for package staging. If you run
+`$PREFIX/lib/niri-harness`. `DESTDIR` works for package staging. `make link`
+instead links `$PREFIX/bin/niri-harness` to this checkout, so an edit here takes
+effect at once. If you run
 `bin/niri-harness` from a checkout, it calls `make` itself the first time it
 needs a build artifact.
 
@@ -94,7 +97,7 @@ exit status and the end of its output. If it keeps running but never maps one,
 | Option | Effect |
 | --- | --- |
 | `--name NAME` | Session name. Defaults to the program's name, with `-2`, `-3`... added if that one is running. |
-| `--root DIR` | Where logs and screenshots go. Defaults to `~/.cache/niri-harness/NAME`, cleared of old logs on each start. |
+| `--root DIR` | Where logs and screenshots go. Defaults to `~/.cache/niri-harness/NAME`, cleared of old logs on each start. A root a running session is using is refused. |
 | `--width PX` | Logical width the app lays out against (default 1600; 320 to 7680 headless). `host` accepts whatever size the backend gives. |
 | `--backend window` | Draw into a visible window on your desktop instead of headless `Xvfb`, so you can watch. |
 | `--host-bus` | Share your D-Bus session instead of getting a private one. This also turns off the accessibility tree, so the session uses OCR only. |
@@ -102,12 +105,60 @@ exit status and the end of its output. If it keeps running but never maps one,
 | `--env K=V` | Set an environment variable for the application. Repeatable. |
 | `--no-window-wait` | Return once the compositor is up, for commands that never open a window. |
 | `--timeout SECONDS` | How long to wait for the window (default 40). |
+| `--idle-timeout SECONDS` | Stop drawing a headless session after this long without a harness command (default 10, at least 1). `0` keeps it drawing. See [Idle sessions](#idle-sessions). |
 
-`list` shows sessions and `stop [NAME]` tears one down. `env [NAME]` prints
-`export` lines for the session's `WAYLAND_DISPLAY`, `NIRI_SOCKET` and private
-`DBUS_SESSION_BUS_ADDRESS`, so you can point your own tools at it:
+`list` shows sessions, whether each is live, asleep or dead, and how much CPU
+each is using right now. `stop [NAME]` tears one down. `env [NAME]` prints
+`export` lines for the session's `WAYLAND_DISPLAY`, `NIRI_SOCKET`, private
+`DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, so you can point your own tools at it:
 `eval "$(niri-harness env)"`. Like every other command, these pick the only
-running session when you do not name one.
+running session when you do not name one. Everything you start from that shell
+afterwards belongs to the session, and `stop` and `gc` end it along with the
+session.
+
+For scripts, prefer `niri-harness --session NAME exec -- COMMAND [ARG...]`. It
+refuses to run anything unless that session is live, and it removes the
+caller's own `WAYLAND_DISPLAY`, `NIRI_SOCKET`, `DISPLAY`, `XAUTHORITY` and bus
+address instead of layering the session's on top. So a helper whose session
+failed to start fails too, instead of acting on your desktop. It wakes the
+session before the command starts, but does not keep it awake while the command
+runs, so an application started this way still lets the session go to sleep.
+Pass `exec --keep-awake` for a command that reads the screen itself and needs
+current frames the whole time.
+
+Everything started through `exec` or from a shell set up with `env` carries the
+session's private runtime, and `stop` and `gc` end it with the session. That
+includes daemons it leaves running, such as a build server or `tmux new -d`, even
+if other work outside the session has come to rely on them. Start shared daemons
+outside the session.
+
+Each private bus gets its own runtime directory, with access restricted to your
+user. Its document portal mounts live there, so stopping a nested session cannot
+remove the host desktop's document mount and prevent Flatpak apps from launching.
+`WAYLAND_DISPLAY` points to the nested compositor's socket by absolute path.
+`stop` ends everything that carries the private runtime, including the bus
+daemon and the services it activated (document portal, permission store,
+gvfs), which outlive the session otherwise. It then unmounts their FUSE
+filesystems, lazily if they are busy, and removes the directory. If a
+filesystem still cannot be unmounted, it leaves the directory in place and
+reports its path. A command that runs `stop` from inside the session, through
+`exec`, is not ended along with it.
+
+`gc` cleans up after sessions that are over: dead records, and private runtimes
+no running session uses, with the processes and mounts still in them. Each
+runtime holds a `.niri-harness-live` file that its session's compositor keeps
+locked while it runs. A runtime counts as in use while that lock is held, or
+while the compositor that made it is running, whichever state directory or pid
+namespace that session was started in. `gc` only removes directories holding
+that file, so another tool's `nh-*` directory is never touched. Runtimes
+changed in the last minute are left alone as well; `--grace SECONDS` changes
+that, down to 5 seconds. `gc --dry-run` counts what would go without touching
+anything. It never touches the desktop's own runtime or the services in it.
+
+`--env XDG_RUNTIME_DIR=...` is rejected for private sessions. `--host-bus` keeps
+the desktop's runtime and the inherited bus. A harness command run inside a
+session always works in the desktop's runtime, so it finds the same sessions as
+one run outside.
 
 ### 2. Look
 
@@ -128,7 +179,8 @@ tree was not used. `--no-text` skips OCR. The frame it looked at is saved as
 | Command | What it does |
 | --- | --- |
 | `click TARGET` | Click. `--double`, `--button right\|middle`, `--stale-ok` to reuse the last `observe` instead of looking again. |
-| `type TEXT` | Type literal text into the focused widget. |
+| `hover TARGET` | Move the pointer onto a target without clicking, for tooltips and hover states. `--stale-ok`. |
+| `type TEXT` | Type literal text into the focused widget. Tab and a line ending (`\n`, `\r` or `\r\n`) press Tab and Enter; other control characters are refused. `--stdin` reads the text from stdin instead, and reports only its length, even in errors, for secrets. A trailing newline there presses Enter too, so use `printf %s "$secret"` rather than `echo` unless you want to submit. |
 | `key CHORD...` | Press chords, e.g. `key ctrl+s`, `key ctrl+shift+w Escape`. |
 | `scroll v\|h NOTCHES` | Scroll; `--at TARGET` moves the pointer there first. |
 | `drag FROM TO` | Press at one target, move to another, release. `--steps`, `--button`. |
@@ -137,7 +189,7 @@ tree was not used. `--no-text` skips OCR. The frame it looked at is saved as
 | `heal` | Close an open Overview, focus and maximise the window, and report what it repaired. Also runs before every action. |
 | `logs` | Show the end of the application's output. `--lines`. |
 
-`click`, `type`, `key`, `scroll` and `drag` accept `--settle SECONDS` to wait
+`click`, `hover`, `type`, `key`, `scroll` and `drag` accept `--settle SECONDS` to wait
 for the UI to settle and `--shot NAME` to keep the resulting frame. Each prints
 one line: what it did and how much of the frame changed.
 
@@ -150,6 +202,22 @@ key ctrl+s: no change
 A handful of typed characters in a large window can fall under the noise
 floor, which is why that case gets its own wording. `--json` gives the exact
 `frame_changed_fraction` and `changed`.
+
+Keys are pressed as on a physical US keyboard: each on its own key, with
+modifiers pressed as keys, so an application that reads physical keys sees the
+same thing as one that reads characters. A key in a chord is a keysym name
+(`Escape`, `F5`, `Left`, `exclam`, `KP_1`, matched in any case), a single
+character (`!`, `é`), or one of `ctrl`/`control`, `shift`, `alt`,
+`super`/`logo`/`win`, `altgr`, `capslock`, `enter`, `esc`, `pageup`/`pgup`,
+`pagedown`/`pgdn`, `del` and `ins`. A letter names its key, as shortcuts are
+written, so `ctrl+S` is `ctrl+s`; add `shift` for a capital. A shifted symbol is
+pressed with shift, so `key ctrl+exclam` and `key ctrl+shift+1` send the same
+keys, and a keypad key that needs NumLock gets it. The plus key is `ctrl++` or
+`ctrl+plus`. A lock such as Caps Lock lasts until the end of the `key` command
+that set it. If any chord in a command is invalid, none of them is pressed. A
+character the US layout lacks, in `type` or in a chord, is delivered on a key
+the layout leaves empty or uses for a media key: it arrives as that character,
+but on a key whose physical code is not a character's.
 
 ### Targets
 
@@ -232,14 +300,52 @@ Screenshots use `grim`'s screencopy protocol rather than niri's screenshot
 action, so they never touch your clipboard or send notifications.
 
 `stop` kills the session's whole process group, including the
-accessibility bus, which otherwise outlives the app. Before it signals
-anything, it checks both the recorded pid and that process's start time, so a
-stale record can never kill an unrelated process that has reused the pid.
+accessibility bus, which otherwise outlives the app. Before it signals the
+group, it checks both the recorded pid and that process's start time, so a
+stale record can never kill an unrelated process that has reused the pid. It
+then ends every process started with the session's private runtime, which it
+recognises by that directory in the process's environment.
 
 The nested niri config (`share/nested.kdl`) turns off animations, hot corners,
 gaps and key repeat. Screenshots then show settled frames, the pointer cannot
 open the Overview by accident, and injected keystrokes are not read as held
 keys.
+
+## Idle sessions
+
+Nothing paces a headless session. The nested compositor redraws as soon as
+the application commits a frame, and the X server behind it has no refresh
+to wait for. So an application that animates anything, such as a spinner,
+keeps the compositor drawing whole frames in software as fast as it can. With
+a GTK spinner at 1600x1000, that measured 5 to 11 CPUs for the compositor,
+against 1% for the application, for as long as the session ran.
+
+So a headless session that goes `--idle-timeout` seconds (default 10) without
+a harness command goes to sleep. The harness powers off its output, as a
+desktop does for a screen nobody is looking at. The compositor then stops
+drawing and lets the application draw once a second, which costs close to
+nothing. Every command that looks at or acts on a session wakes it first and
+gives the application a moment to redraw, so `observe`, `shot`, `wait` and the
+actions see what it would have shown had it stayed awake. Pointer and keyboard
+input also wake it.
+
+While it sleeps, a screenshot taken directly with `grim` still works, but it
+can be up to a second behind the application. To drive the session with your
+own tools, run them with `niri-harness exec --keep-awake`, which keeps it awake
+until they exit, along with any background process that inherits their open
+files. Plain `exec` only wakes it, which is right for starting the
+application. `list` shows which sessions are asleep. Pass `--idle-timeout 0`
+to keep a session drawing all the time, for example to record it.
+
+While awake, a headless compositor draws in llvmpipe with two rasterizer
+threads (`LP_NUM_THREADS=2`) instead of one per CPU, which measured about a
+third less CPU on an animating client. Set `LP_NUM_THREADS` before `start` to
+change it.
+
+A headless session's compositor also runs under the process name `niri-nested`. Priority
+daemons such as ananicy-cpp can raise the priority of any process named `niri`,
+taking it for your desktop. Under its own name, a session keeps the priority
+of whoever started it, and never runs ahead of that caller's own builds.
 
 ## Troubleshooting
 
@@ -251,6 +357,9 @@ keys.
   Read the output it prints, or the whole of `ROOT/session.log`; the error
   names the file. If the app is single-instance, check that you did not pass
   `--host-bus`.
+- **`stop` says "runtime retained at ...", or `$XDG_RUNTIME_DIR` fills up with
+  `nh-*` directories.** Run `niri-harness gc`. It also cleans up after sessions
+  that crashed or were never stopped.
 - **A control is missing from `observe`.** It may be disabled, off screen, or
   unreadable to OCR at the current size. Try `--observer ocr`, or a larger
   `--width`.
@@ -267,7 +376,9 @@ light-on-dark text. End-to-end tests start real nested sessions. They check
 that a terminal's output can be read back, that a bad command fails fast, that
 a session does not share your D-Bus session, that a headless session maps no
 host window, that a GTK app can be driven through its tree without reading any
-pixels, and that `stop` leaves no processes behind.
+pixels, that `stop` leaves no processes or mounts behind even after the
+compositor crashed, and that `gc` clears a crashed session while keeping a live
+one.
 
 Tests whose dependencies are missing are skipped, with a message. The
 `--backend window` test also skips by default because it maps a window on your
@@ -280,7 +391,7 @@ bin/niri-harness      the CLI
 share/a11y_probe.py   reads a session's accessibility tree (run as a subprocess)
 share/nested.kdl      nested niri configuration
 src/vptr.c            virtual pointer injector
-src/vkbd.c            virtual keyboard injector for text
+src/vkbd.c            virtual keyboard injector for text and key chords
 protocols/            Wayland protocol XML for the injectors
 tests/                self-test
 ```

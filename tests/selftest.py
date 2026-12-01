@@ -20,6 +20,7 @@ import json
 import importlib.util
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,54 @@ def test_start_takes_the_program_and_its_arguments_verbatim() -> None:
           args.width == "1200" and args.name is None, str(args))
     check("everything from the program on is the program's",
           args.argv == ["./app", "--name", "-x"], str(args.argv))
+
+
+def test_hover_resolves_a_target_like_click() -> None:
+    args = H.build_parser().parse_args(["hover", "Save", "--stale-ok", "--window", "app"])
+    check("hover takes a target", args.target == "Save", str(args))
+    check("and the options click has",
+          args.stale_ok and args.window == "app" and args.settle == 0.4, str(args))
+
+
+def test_focus_is_returned_only_while_the_session_holds_it() -> None:
+    """A window session maps on the host, which may focus it; that focus is
+    given back. Focus the caller moved elsewhere while the session started is
+    theirs, and taking it back would be the interruption this exists to undo."""
+    sent: list[list[str]] = []
+    focused: dict | None = None
+    original_focused, original_run = H.host_focused, H.run
+    H.host_focused = lambda: focused
+    H.run = lambda argv, **kwargs: sent.append(argv) or subprocess.CompletedProcess(argv, 0)
+    try:
+        focused = {"id": 9, "pid": 4242}
+        check("focus taken by the session is returned",
+              H.restore_host_focus(7, 4242) is not None and sent
+              and sent[-1][-1] == "7", str(sent))
+        sent.clear()
+        focused = {"id": 8, "pid": 1}
+        check("focus the caller moved is left alone",
+              H.restore_host_focus(7, 4242) is None and not sent, str(sent))
+        focused = None
+        check("nothing focused is left alone",
+              H.restore_host_focus(7, 4242) is None and not sent, str(sent))
+        check("no previous window is left alone",
+              H.restore_host_focus(None, 4242) is None and not sent, str(sent))
+    finally:
+        H.host_focused, H.run = original_focused, original_run
+
+
+def test_a_bus_that_failed_to_start_says_why() -> None:
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        check("no log, nothing to add", H.a11y_bus_failure(root) == "", "")
+        (root / "a11y.log").write_text(
+            "ERROR dirwatch_add @ ../src/util/dirwatch.c +122: No space left on device\n"
+            "      launcher_load_service_dir @ ../src/launch/launcher.c +788\n"
+            "Failed to launch bus: Bus exited with code 1\n"
+        )
+        reason = H.a11y_bus_failure(root)
+        check("the bus's own error is reported",
+              "No space left on device" in reason and "a11y.log" in reason, reason)
 
 
 def test_a_session_is_named_after_its_program() -> None:
@@ -722,17 +771,173 @@ def test_a_session_does_not_share_the_callers_message_bus() -> None:
         root = Path(scratch) / "run"
         session = H.start_session(
             "niri-harness-selftest-bus",
-            "exec alacritty -e sh -c 'sleep 600'",
+            "printf '%s\\n%s\\n' \"$XDG_RUNTIME_DIR\" \"$WAYLAND_DISPLAY\" > "
+            + H.shell_quote(str(root / "app.env"))
+            + "; exec alacritty -e sh -c 'sleep 600'",
             root=root, portal=None, env_overrides={}, timeout=60.0,
         )
+        runtime = session.runtime
         try:
             bus = session.bus
             check("the session reports a bus of its own", bool(bus), repr(bus))
             check("it is not the caller's",
                   bus != os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
                   f"{bus!r} == caller's")
+            check("the session reports its private runtime", runtime is not None)
+            if runtime is not None:
+                app_runtime, app_display = (root / "app.env").read_text().splitlines()
+                check("the application uses the recorded runtime",
+                      Path(app_runtime) == runtime, app_runtime)
+                check("external clients receive the same runtime",
+                      session.env.get("XDG_RUNTIME_DIR") == app_runtime,
+                      repr(session.env))
+                check("the runtime is private", runtime.stat().st_mode & 0o777 == 0o700)
+                check("the Wayland socket stays reachable across runtimes",
+                      Path(app_display).is_absolute() and Path(app_display).exists(),
+                      app_display)
+                check("external Wayland clients receive that socket",
+                      session.env["WAYLAND_DISPLAY"] == app_display,
+                      repr(session.env))
+                restored = H.load_session(session.name)
+                check("reloaded sessions retain their runtime",
+                      restored.runtime == runtime and restored.env == session.env,
+                      repr(restored.env))
         finally:
             H.stop_session(session)
+        if runtime is not None:
+            check("stopping a session removes its runtime", not runtime.exists(), str(runtime))
+
+
+def test_private_document_portals_do_not_replace_each_others_mounts() -> None:
+    """Exercise the real FUSE mounts without ever sharing the host runtime.
+
+    A private bus alone used to let its document portal replace the caller's
+    mount. The synthetic caller below keeps even a regressed implementation
+    away from the desktop's portal.
+    """
+    require("dbus-run-session")
+    require("gdbus")
+    require("fusermount3")
+    if not Path("/usr/share/dbus-1/services/org.freedesktop.portal.Documents.service").exists():
+        raise _Skip("the document portal is not installed")
+    if not Path("/dev/fuse").exists():
+        raise _Skip("FUSE is unavailable")
+
+    def mount_id(path: Path) -> str | None:
+        # Paths below use mkdtemp-generated names without mountinfo escapes.
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            fields = line.split()
+            if fields[4] == str(path):
+                return fields[0]
+        return None
+
+    host_doc = Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent")) / "doc"
+    host_mount = mount_id(host_doc)
+    scratch = Path(tempfile.mkdtemp(prefix="nh-portal-", dir="/tmp"))
+    caller_runtime = scratch / "caller"
+    caller_runtime.mkdir(mode=0o700)
+    roots: list[Path] = []
+    processes: list[subprocess.Popen] = []
+    starts: dict[int, int | None] = {}
+    runtimes: list[Path] = []
+
+    def start(label: str) -> tuple[subprocess.Popen, Path, Path]:
+        root = scratch / label
+        root.mkdir()
+        roots.append(root)
+        script = root / "activate.py"
+        script.write_text(
+            "import os, pathlib, subprocess, time\n"
+            "subprocess.run(['gdbus', 'call', '--session', '--dest', "
+            "'org.freedesktop.portal.Documents', '--object-path', "
+            "'/org/freedesktop/portal/documents', '--method', "
+            "'org.freedesktop.portal.Documents.GetMountPoint'], check=True, timeout=15)\n"
+            f"pathlib.Path({str(root / 'ready')!r}).write_text(os.environ['XDG_RUNTIME_DIR'])\n"
+            f"while not pathlib.Path({str(root / 'stop')!r}).exists(): time.sleep(0.05)\n"
+        )
+        env = {
+            **os.environ,
+            "XDG_RUNTIME_DIR": str(caller_runtime),
+            "XDG_DATA_HOME": str(root / "data"),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_CACHE_HOME": str(root / "cache"),
+            "WAYLAND_DISPLAY": str(caller_runtime / "unused-wayland"),
+        }
+        private = caller_runtime / f"nh-{label[:4].ljust(4, 'x')}{len(runtimes):04d}"
+        private.mkdir(mode=0o700)
+        command = H.private_bus(
+            f"exec {H.shell_quote(sys.executable)} {H.shell_quote(str(script))}", root, private
+        )
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", command], env=env, start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        processes.append(proc)
+        starts[proc.pid] = H.process_start(proc.pid)
+        deadline = time.monotonic() + 20
+        while not (root / "ready").exists():
+            if proc.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError(H.application_output(root))
+            time.sleep(0.05)
+        runtime = Path((root / "ready").read_text())
+        runtimes.append(runtime)
+        return proc, root, runtime
+
+    def stop(proc: subprocess.Popen, root: Path) -> None:
+        (root / "stop").touch()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=5)
+        # Services activated on the bus can briefly outlive its main command.
+        H.sweep_process_group(proc.pid, root, H.boot_id(), starts[proc.pid])
+
+    try:
+        first_proc, first_root, first_runtime = start("reference")
+        first_mount = mount_id(first_runtime / "doc")
+        check("the reference portal mounts a real FUSE filesystem", first_mount is not None)
+        check("the private bus leaves its caller's runtime alone",
+              first_runtime != caller_runtime, str(first_runtime))
+        second_proc, second_root, second_runtime = start("nested")
+        check("concurrent private buses have distinct runtimes",
+              second_runtime != first_runtime, str(second_runtime))
+        check("the second portal also mounts successfully",
+              mount_id(second_runtime / "doc") is not None)
+        check("starting another portal preserves the reference mount",
+              mount_id(first_runtime / "doc") == first_mount and first_mount is not None)
+        stop(second_proc, second_root)
+        check("stopping another portal preserves the reference mount",
+              mount_id(first_runtime / "doc") == first_mount and first_mount is not None)
+        stop(first_proc, first_root)
+        check("the desktop's document mount is untouched", mount_id(host_doc) == host_mount)
+    finally:
+        for proc, root in zip(processes, roots):
+            stop(proc, root)
+        # Removal only acts in the desktop's runtime, which here is the
+        # synthetic caller's.
+        desktop = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = str(caller_runtime)
+        try:
+            for runtime in runtimes:
+                H.remove_runtime(runtime)
+        finally:
+            if desktop is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = desktop
+        # If an implementation fails to record its runtime, its portal may
+        # have mounted under the synthetic caller. Only this test owns it.
+        for runtime in {caller_runtime, *runtimes}:
+            if mount_id(runtime / "doc") is not None:
+                subprocess.run(["fusermount3", "-u", str(runtime / "doc")],
+                               capture_output=True, timeout=5)
+        mounted = [line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()
+                   if line.split()[4].startswith(str(scratch) + "/")]
+        if mounted:
+            check("test portal mounts are cleaned up", False, repr(mounted))
+        else:
+            shutil.rmtree(scratch)
 
 
 def test_a_headless_session_maps_nothing_and_is_sized_exactly() -> None:
@@ -780,6 +985,7 @@ def test_a_headless_session_maps_nothing_and_is_sized_exactly() -> None:
 def test_a_declared_control_is_found_without_reading_the_screen() -> None:
     """The accessibility path, end to end, against a real toolkit."""
     require("niri")
+    require("Xvfb")
     require("gnome-text-editor")
     if H.find_a11y_programs() is None:
         raise _Skip("the at-spi accessibility bus is not installed")
@@ -1005,6 +1211,95 @@ def alive(pids: "list[int]") -> "list[int]":
     whether it did or not.
     """
     return [pid for pid in pids if process_state(pid) not in (None, "Z")]
+
+
+def test_injectors_refuse_to_run_outside_the_harness() -> None:
+    """vkbd and vptr run by hand must not type or click into whatever display
+    the shell inherited, which is often the user's real desktop. They refuse
+    unless the harness's marker names the display they would connect to."""
+    H.ensure_built()
+    fake = {k: v for k, v in os.environ.items() if k != "NIRI_HARNESS_INJECT_DISPLAY"}
+    fake["WAYLAND_DISPLAY"] = "niri-harness-selftest-no-such-display"
+    cases = {
+        "no marker": fake,
+        "a marker for another display": {**fake, "NIRI_HARNESS_INJECT_DISPLAY": "wayland-other"},
+    }
+    for program, args in ((H.VKBD, ["-k", "plus"]), (H.VPTR, ["a", "1", "1"])):
+        for label, env in cases.items():
+            result = subprocess.run([str(program), *args], env=env, capture_output=True,
+                                    text=True, timeout=10)
+            check(f"{program.name} refuses with {label}",
+                  result.returncode == 2 and "refusing to inject" in result.stderr,
+                  f"{result.returncode} {result.stderr!r}")
+    session = H.Session(name="fake", root=Path("/nonexistent"), display="wayland-fake",
+                        socket="/nonexistent/sock", pid=0)
+    env = H.injector_env(session)
+    check("harness calls carry a marker for the session's own display",
+          env.get("NIRI_HARNESS_INJECT_DISPLAY") == env.get("WAYLAND_DISPLAY") == session.env["WAYLAND_DISPLAY"],
+          repr({k: env.get(k) for k in ("WAYLAND_DISPLAY", "NIRI_HARNESS_INJECT_DISPLAY")}))
+
+
+def test_exec_never_reaches_the_callers_desktop() -> None:
+    """A helper run for a session must not fall back to the caller's own
+    desktop: a missing or dead session refuses to run the command at all, and
+    a live one replaces every host display variable rather than adding to it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        session = H.Session(name="fake", root=Path(tmp), display="wayland-fake",
+                            socket=str(Path(tmp) / "sock"), pid=0)
+        host = {"WAYLAND_DISPLAY": "wayland-1", "NIRI_SOCKET": "/run/host.sock",
+                "DISPLAY": ":0", "XAUTHORITY": "/home/x", "WAYLAND_SOCKET": "3",
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/host-bus", "HOME": "/home/me"}
+        variables = H.exec_environment(session, host)
+        check("the session's compositor replaces the host's",
+              variables.get("NIRI_SOCKET") == session.socket, repr(variables))
+        check("the session's display replaces the host's",
+              variables.get("WAYLAND_DISPLAY") == session.env["WAYLAND_DISPLAY"],
+              repr(variables))
+        leaked = [k for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET") if k in variables]
+        check("no other route to the host survives", not leaked, repr(leaked))
+        check("unrelated variables are kept", variables.get("HOME") == "/home/me")
+
+        marker = Path(tmp) / "ran"
+        for name in ("niri-harness-selftest-missing",):
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "bin" / "niri-harness"), "--session", name, "exec", "--",
+                 "touch", str(marker)],
+                capture_output=True, text=True, timeout=30,
+            )
+            check("a missing session refuses", result.returncode != 0, result.stderr)
+        check("the command never ran", not marker.exists())
+
+        # A record whose compositor has exited is refused the same way.
+        exited = subprocess.Popen(["true"])
+        exited.wait()
+        dead = H.Session(name="niri-harness-selftest-exec-dead", root=Path(tmp),
+                         display="wayland-fake", socket=str(Path(tmp) / "sock"), pid=exited.pid)
+        H.save_session(dead)
+        try:
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "bin" / "niri-harness"), "--session", dead.name,
+                 "exec", "--", "touch", str(marker)],
+                capture_output=True, text=True, timeout=30,
+            )
+        finally:
+            H.session_file(dead.name).unlink(missing_ok=True)
+        check("a session whose compositor has exited refuses",
+              result.returncode != 0 and "not running" in result.stderr, result.stderr)
+        check("and the command never ran there either", not marker.exists())
+
+        private = H.Session(name="fake", root=Path(tmp), display="wayland-fake",
+                            socket=str(Path(tmp) / "sock"), pid=0,
+                            runtime_dir="/run/user/1000/nh-AbCd1234")
+        variables = H.exec_environment(private, {**host, "XDG_RUNTIME_DIR": "/run/user/1000"})
+        check("a private session's runtime replaces the caller's",
+              variables.get("XDG_RUNTIME_DIR") == "/run/user/1000/nh-AbCd1234", repr(variables))
+        check("and its display is reached by absolute path",
+              variables.get("WAYLAND_DISPLAY") == str(Path(tmp) / "wayland-fake"), repr(variables))
+        check("and the caller's bus never stands in for its own",
+              "DBUS_SESSION_BUS_ADDRESS" not in variables, repr(variables))
+        check("a session on the caller's bus keeps the caller's bus address",
+              H.exec_environment(session, host).get("DBUS_SESSION_BUS_ADDRESS")
+              == host["DBUS_SESSION_BUS_ADDRESS"])
 
 
 def test_a_stale_record_never_signals_a_strangers_process_group() -> None:
@@ -1791,10 +2086,874 @@ def test_heal_claims_no_repair_it_did_not_make() -> None:
             H.stop_session(session)
 
 
+KEYLOG_FIXTURE = """
+import json
+import sys
+
+import gi
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gtk
+
+LOG = open(sys.argv[1], "a", buffering=1)
+MODIFIERS = [
+    (Gdk.ModifierType.CONTROL_MASK, "ctrl"),
+    (Gdk.ModifierType.SHIFT_MASK, "shift"),
+    (Gdk.ModifierType.ALT_MASK, "alt"),
+    (Gdk.ModifierType.SUPER_MASK, "super"),
+]
+
+
+def on_key(controller, keyval, keycode, state):
+    held = "+".join(name for mask, name in MODIFIERS if state & mask)
+    char = chr(Gdk.keyval_to_unicode(keyval) or 0)
+    event = {"name": Gdk.keyval_name(keyval), "char": char, "code": keycode, "mods": held}
+    LOG.write(json.dumps(event) + "\\n")
+    return True
+
+
+def on_activate(app):
+    window = Gtk.ApplicationWindow(application=app, title="KeyProbe")
+    keys = Gtk.EventControllerKey()
+    # Ahead of every widget, so Tab and Escape are seen before focus handling
+    # or a default action can claim them.
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    keys.connect("key-pressed", on_key)
+    window.add_controller(keys)
+    window.set_child(Gtk.Label(label="Keys"))
+    window.present()
+
+
+app = Gtk.Application(application_id="dev.niriharness.KeyProbe")
+app.connect("activate", on_activate)
+app.run([])
+"""
+
+MODIFIER_KEYS = {
+    "Control_L", "Shift_L", "Alt_L", "Super_L", "ISO_Level3_Shift", "Caps_Lock", "Num_Lock",
+}
+
+# What each chord must deliver, as a physical US keyboard delivers it: the
+# keysym, the X keycode of the key it is on (evdev + 8), and the modifiers held.
+# None for a keycode means the character has no key on a US keyboard, so any
+# key will do as long as an X client can see it.
+CHORDS = [
+    ("Escape", [("Escape", 9, "")]),
+    ("1", [("1", 10, "")]),
+    ("ctrl+shift+1", [("exclam", 10, "ctrl+shift")]),
+    ("ctrl+exclam", [("exclam", 10, "ctrl+shift")]),
+    ("ctrl+1", [("1", 10, "ctrl")]),
+    ("shift+2", [("at", 11, "shift")]),
+    ("exclam", [("exclam", 10, "shift")]),
+    ("!", [("exclam", 10, "shift")]),
+    ("F5", [("F5", 71, "")]),
+    ("f12", [("F12", 96, "")]),
+    ("Tab", [("Tab", 23, "")]),
+    ("Return", [("Return", 36, "")]),
+    ("enter", [("Return", 36, "")]),
+    ("esc", [("Escape", 9, "")]),
+    ("Left", [("Left", 113, "")]),
+    ("Up", [("Up", 111, "")]),
+    ("Right", [("Right", 114, "")]),
+    ("Down", [("Down", 116, "")]),
+    ("alt+Left", [("Left", 113, "alt")]),
+    ("super+F12", [("F12", 96, "super")]),
+    ("ctrl+s", [("s", 39, "ctrl")]),
+    ("ctrl+shift+s", [("S", 39, "ctrl+shift")]),
+    ("shift+slash", [("question", 61, "shift")]),
+    ("ctrl++", [("plus", 21, "ctrl+shift")]),
+    ("ctrl+minus", [("minus", 20, "ctrl")]),
+    ("ctrl+é", [("eacute", None, "ctrl")]),
+    # A letter names its key, as shortcuts are written; capitals take shift.
+    ("ctrl+S", [("s", 39, "ctrl")]),
+    # Keypad digits are reached with NumLock, not lent a spare key.
+    ("KP_1", [("KP_1", 87, "")]),
+    # A lock lasts the command that set it and no longer.
+    ("capslock a", [("A", 38, "")]),
+    ("a", [("a", 38, "")]),
+]
+
+
+def received(log: Path) -> "list[dict]":
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines() if line]
+
+
+def press_and_collect(log: Path, wanted: int, press) -> "list[dict]":
+    """Run `press`, then return the key presses it caused, modifiers apart."""
+    before = len(received(log))
+    press()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        new = received(log)[before:]
+        if sum(event["name"] not in MODIFIER_KEYS for event in new) >= wanted:
+            break
+        time.sleep(0.05)
+    # A little longer, so a stray extra key is caught rather than left for the
+    # next row to trip over.
+    time.sleep(0.15)
+    return received(log)[before:]
+
+
+def matches(event: dict, name: str, code: "int | None", mods: str) -> bool:
+    if code is None:
+        code_ok = 8 < event["code"] <= 255
+    else:
+        code_ok = event["code"] == code
+    return event["name"] == name and code_ok and event["mods"] == mods
+
+
+def test_keys_arrive_as_a_physical_keyboard_sends_them() -> None:
+    """Every key reaches the application on its own key, with its modifiers.
+
+    The injector used to number its keys from evdev 1 in the order it met
+    them, so every chord arrived on the key where a keyboard has Escape. A
+    client reading keysyms saw `1`; one reading physical keys - a browser's
+    KeyboardEvent.code, winit, SDL, a layout-independent shortcut - saw Escape,
+    and ctrl+shift+1 arrived as `1` with shift unconsumed, which no keyboard
+    sends. Checked against a real GTK client's key events, so the assertion
+    covers the whole path through the compositor.
+    """
+    require("niri")
+    require("Xvfb")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+    except (ImportError, ValueError):
+        raise _Skip("python bindings for GTK 4 are not installed") from None
+
+    with tempfile.TemporaryDirectory() as scratch:
+        fixture = Path(scratch) / "keylog.py"
+        fixture.write_text(KEYLOG_FIXTURE)
+        log = Path(scratch) / "keys.jsonl"
+        session = H.start_session(
+            "niri-harness-selftest-keys",
+            f"exec {sys.executable} {fixture} {log}",
+            root=Path(scratch) / "run",
+            portal=None,
+            env_overrides={},
+            timeout=90.0,
+        )
+        try:
+            # The first key a fresh client sees can race its focus; prime it.
+            deadline = time.monotonic() + 10
+            while not received(log) and time.monotonic() < deadline:
+                H.keyboard_key(session, "Escape")
+                time.sleep(0.3)
+            if not received(log):
+                raise _Skip("the client never received a key")
+            # Let a late priming key land before the rows start counting.
+            time.sleep(0.3)
+
+            for chord, wanted in CHORDS:
+                events = press_and_collect(
+                    log, len(wanted), lambda: H.keyboard_key(session, *chord.split(" "))
+                )
+                keys = [event for event in events if event["name"] not in MODIFIER_KEYS]
+                check(
+                    f"key {chord}",
+                    len(keys) == len(wanted)
+                    and all(matches(got, *want) for got, want in zip(keys, wanted)),
+                    f"got {keys}, wanted {wanted}",
+                )
+
+            sequence = ("Tab", "ctrl+shift+1", "Escape")
+            wanted = [("Tab", 23, ""), ("exclam", 10, "ctrl+shift"), ("Escape", 9, "")]
+            events = press_and_collect(log, len(wanted), lambda: H.keyboard_key(session, *sequence))
+            keys = [event for event in events if event["name"] not in MODIFIER_KEYS]
+            check(
+                "several chords arrive in order",
+                len(keys) == len(wanted)
+                and all(matches(got, *want) for got, want in zip(keys, wanted)),
+                f"got {keys}, wanted {wanted}",
+            )
+
+            # A misspelt chord must not leave the chords before it sent, or a
+            # failed command has already changed the application.
+            before = len(received(log))
+            try:
+                H.keyboard_key(session, "Tab", "ctrl+bogus")
+                refused = False
+            except H.HarnessError:
+                refused = True
+            time.sleep(0.3)
+            check("a misspelt chord fails the command and sends nothing",
+                  refused and len(received(log)) == before,
+                  f"refused={refused}, sent {received(log)[before:]}")
+
+            # Modifiers are keys of their own, on their own keys, as a client
+            # that tracks key state rather than modifier masks needs them.
+            events = press_and_collect(log, 1, lambda: H.keyboard_key(session, "ctrl+shift+1"))
+            modifiers = [(e["name"], e["code"]) for e in events if e["name"] in MODIFIER_KEYS]
+            check("ctrl and shift are pressed on their own keys",
+                  modifiers == [("Control_L", 37), ("Shift_L", 50)], str(modifiers))
+
+            # `(` and `<` also sit unshifted on the keypad's paren keys and the
+            # ISO key, which a US keyboard does not have.
+            text = "aZ1!@ ~(<é€"
+            wanted = [
+                ("a", 38, ""), ("Z", 52, "shift"), ("1", 10, ""), ("exclam", 10, "shift"),
+                ("at", 11, "shift"), ("space", 65, ""), ("asciitilde", 49, "shift"),
+                ("parenleft", 18, "shift"), ("less", 59, "shift"),
+                ("eacute", None, ""), ("EuroSign", None, ""),
+            ]
+            events = press_and_collect(log, len(wanted), lambda: H.keyboard_text(session, text))
+            keys = [event for event in events if event["name"] not in MODIFIER_KEYS]
+            check(
+                "typed text arrives on the keys of a US keyboard",
+                len(keys) == len(wanted)
+                and all(matches(got, *want) for got, want in zip(keys, wanted)),
+                f"got {keys}, wanted {wanted}",
+            )
+
+            # More distinct characters than the US layout has spare keys for,
+            # so the injector has to change keymap between characters.
+            accents = "àáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ"
+            events = press_and_collect(log, len(accents), lambda: H.keyboard_text(session, accents))
+            got = "".join(event["char"] for event in events if event["name"] not in MODIFIER_KEYS)
+            check("a long run of non-US characters arrives exactly", got == accents,
+                  f"got {got!r}, wanted {accents!r}")
+        finally:
+            H.stop_session(session)
+
+
+SPINNER_FIXTURE = """
+import sys
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
+
+trigger = Path(sys.argv[1])
+
+
+def on_activate(app):
+    window = Gtk.ApplicationWindow(application=app, title="SpinnerProbe")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+    spinner = Gtk.Spinner()
+    spinner.set_size_request(64, 64)
+    spinner.start()
+    label = Gtk.Label()
+    label.set_markup("<span size='xx-large'>Waiting</span>")
+    box.append(spinner)
+    box.append(label)
+    window.set_child(box)
+
+    def poll():
+        if trigger.exists():
+            label.set_markup("<span size='xx-large'>Finished</span>")
+            return False
+        return True
+
+    GLib.timeout_add(50, poll)
+    window.present()
+
+
+app = Gtk.Application(application_id="dev.niriharness.SpinnerProbe")
+app.connect("activate", on_activate)
+app.run([])
+"""
+
+
+def test_an_idle_session_stops_drawing_until_it_is_used_again() -> None:
+    """A spinner nobody is watching must not keep the compositor drawing.
+
+    Nothing paces a headless session, so an animating client keeps the
+    compositor compositing whole frames as fast as it can. Measured with this
+    fixture, that is several CPUs, for as long as the session lives. An idle
+    session is put to sleep, and the next command wakes it and sees what the
+    application drew in the meantime.
+    """
+    require("niri")
+    require("Xvfb")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+    except (ImportError, ValueError):
+        raise _Skip("python bindings for GTK 4 are not installed") from None
+
+    idle = 1.5
+    with tempfile.TemporaryDirectory() as scratch:
+        fixture = Path(scratch) / "spinner.py"
+        fixture.write_text(SPINNER_FIXTURE)
+        trigger = Path(scratch) / "finish"
+        session = H.start_session(
+            "niri-harness-selftest-idle",
+            f"exec {sys.executable} {fixture} {trigger}",
+            root=Path(scratch) / "run",
+            portal=None,
+            env_overrides={},
+            timeout=90.0,
+            idle_timeout=idle,
+        )
+        try:
+            comm = Path(f"/proc/{session.pid}/comm").read_text().strip()
+            check("the compositor is not named like the desktop's",
+                  comm == H.NESTED_COMPOSITOR_NAME, comm)
+            check("the session records how long it may idle",
+                  H.load_session(session.name).idle_timeout == idle,
+                  str(H.load_session(session.name).idle_timeout))
+
+            lease = H.take_lease(session)
+            try:
+                time.sleep(idle * 3)
+                check("a command in progress keeps it awake",
+                      not H.asleep_marker(session).exists())
+            finally:
+                H.release_lease(lease)
+
+            deadline = time.monotonic() + idle + 10.0
+            while time.monotonic() < deadline and not H.asleep_marker(session).exists():
+                time.sleep(0.2)
+            check("left alone, it goes to sleep", H.asleep_marker(session).exists())
+            cpu = H.session_cpu([session], interval=2.0).get(session.name)
+            check("and then costs next to nothing", cpu is not None and cpu < 15.0,
+                  f"{cpu}% of a CPU")
+
+            trigger.touch()
+            time.sleep(0.3)
+            with H.session_awake(session):
+                check("the next command wakes it",
+                      not H.asleep_marker(session).exists())
+                words = " ".join(r.text for r in H.ocr_runs(H.capture_frame(session)))
+                check("and sees what the application drew while it slept",
+                      "Finished" in words, words[:120])
+        finally:
+            H.stop_session(session)
+
+
+def test_an_application_started_with_exec_lets_the_session_sleep() -> None:
+    """`exec` is how applications get started in a session, so it must not
+    keep the session drawing for as long as the application lives.
+
+    It used to hand its activity lease to the program, and a long-lived app,
+    or the runner that starts one, then held the session awake forever: the
+    stuck-spinner cost that going to sleep exists to remove. `--keep-awake`
+    still hands the lease over, for a program that needs current frames.
+    """
+    require("niri")
+    require("Xvfb")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+    except (ImportError, ValueError):
+        raise _Skip("python bindings for GTK 4 are not installed") from None
+
+    idle = 1.5
+    with tempfile.TemporaryDirectory() as scratch:
+        fixture = Path(scratch) / "spinner.py"
+        fixture.write_text(SPINNER_FIXTURE)
+        session = H.start_session(
+            "niri-harness-selftest-exec-idle",
+            "exec sleep 600",
+            root=Path(scratch) / "run",
+            portal=None,
+            env_overrides={},
+            timeout=60.0,
+            expect_window=False,
+            idle_timeout=idle,
+        )
+        harness = [sys.executable, str(ROOT / "bin" / "niri-harness"),
+                   "--session", session.name, "exec"]
+        started: list[subprocess.Popen] = []
+
+        def run_app(*options: str) -> subprocess.Popen:
+            app = subprocess.Popen(
+                harness + list(options) + ["--", sys.executable, str(fixture),
+                                           str(Path(scratch) / "never")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            started.append(app)
+            H.wait_window(session, timeout=60.0)
+            return app
+
+        def holds_lease(pid: int) -> bool:
+            lease = str(H.lease_path(session).resolve())
+            try:
+                return any(
+                    os.path.realpath(fd) == lease
+                    for fd in (str(f) for f in Path(f"/proc/{pid}/fd").iterdir())
+                )
+            except OSError:
+                return False
+
+        def asleep_within(seconds: float) -> bool:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if H.asleep_marker(session).exists():
+                    return True
+                time.sleep(0.2)
+            return False
+
+        try:
+            app = run_app()
+            check("the application keeps no hold on the session",
+                  not holds_lease(app.pid))
+            check("so the session sleeps while it is still running",
+                  asleep_within(idle + 10.0) and app.poll() is None)
+            cpu = H.session_cpu([session], interval=2.0).get(session.name)
+            check("and the spinner costs next to nothing", cpu is not None and cpu < 15.0,
+                  f"{cpu}% of a CPU")
+            app.terminate()
+            app.wait(timeout=10)
+            # Otherwise the next wait for a window could find this one, before
+            # the next program has even started.
+            deadline = time.monotonic() + 10.0
+            while H.windows(session) and time.monotonic() < deadline:
+                time.sleep(0.1)
+
+            with H.session_awake(session):
+                pass
+            kept = run_app("--keep-awake")
+            check("--keep-awake hands the program the lease", holds_lease(kept.pid))
+            check("and the session stays awake while it runs",
+                  not asleep_within(idle * 3) and kept.poll() is None)
+        finally:
+            for app in started:
+                if app.poll() is None:
+                    app.terminate()
+                    app.wait(timeout=10)
+            H.stop_session(session)
+
+
+def test_an_idle_timeout_must_be_a_duration() -> None:
+    refused = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "niri-harness"), "start",
+         "--idle-timeout", "-1", "true"],
+        capture_output=True, text=True, check=False,
+    )
+    check("a negative idle timeout is refused before anything starts",
+          refused.returncode != 0 and "--idle-timeout" in refused.stderr,
+          refused.stderr.strip()[:120])
+    tiny = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "niri-harness"), "start",
+         "--idle-timeout", "0.01", "true"],
+        capture_output=True, text=True, check=False,
+    )
+    check("and so is one short enough to be a busy loop",
+          tiny.returncode != 0 and "at least" in tiny.stderr, tiny.stderr.strip()[:120])
+
+
+def test_a_runtime_proves_its_own_session_is_running() -> None:
+    """`gc` judges a runtime by the lock its compositor holds, which works in
+    any pid namespace, and only ever removes directories the harness made."""
+    previous = os.environ.get("XDG_RUNTIME_DIR")
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as scratch:
+        base = Path(scratch)
+        os.environ["XDG_RUNTIME_DIR"] = str(base)
+        try:
+            held, fd = H.make_private_runtime()
+            check("a new runtime is private to the user",
+                  held.stat().st_mode & 0o777 == 0o700 and H.is_private_runtime(held), str(held))
+            check("and in use while its lock is held", H.runtime_in_use(held))
+            released, other = H.make_private_runtime()
+            os.close(other)
+            check("but not once the lock is let go", not H.runtime_in_use(released))
+            foreign = base / "nh-Foreign1"
+            foreign.mkdir()
+            (foreign / "keep").write_text("someone else's")
+            # The grace period counts from the last change, ctime included,
+            # which cannot be set back.
+            time.sleep(H.GC_MIN_GRACE + 0.5)
+            summary = H.collect_garbage(grace=H.GC_MIN_GRACE)
+            check("gc removes a harness runtime nobody holds", not released.exists(), repr(summary))
+            check("keeps one whose compositor holds it, even unseen", held.exists(), repr(summary))
+            check("and never touches a directory the harness did not make",
+                  (foreign / "keep").exists(), repr(summary))
+            with tempfile.TemporaryDirectory(dir="/var/tmp") as elsewhere:
+                outside = Path(elsewhere) / "nh-Outside1"
+                outside.mkdir()
+                (outside / H.LIVE_MARKER).touch()
+                H.remove_runtime(outside)
+                check("a runtime outside the desktop's runtime is never removed",
+                      outside.exists())
+            unmarked = base / "nh-Unmarke1"
+            unmarked.mkdir()
+            H.remove_runtime(unmarked)
+            check("nor is one without the harness's marker", unmarked.exists())
+            os.close(fd)
+        finally:
+            if previous is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = previous
+
+
+def test_a_runtime_used_below_a_compositor_is_live() -> None:
+    """A runtime whose processes descend from a running harness compositor is
+    in use even when no root records it, as when a record was lost."""
+    runtime = Path(H.runtime_base()) / "nh-Desc1234"
+    saved = H.harness_compositors, H.list_sessions, H.process_parent, H.process_runtime
+    parents = {300: 200, 200: 100, 100: 1, 400: 1}
+    H.harness_compositors = lambda: {100: Path("/nonexistent/root")}
+    H.list_sessions = lambda: []
+    H.process_parent = parents.get
+    H.process_runtime = lambda pid: None
+    try:
+        check("a descendant of the compositor keeps its runtime live",
+              runtime in H.live_runtimes({runtime: [300]}))
+        check("an orphan does not", runtime not in H.live_runtimes({runtime: [400]}))
+    finally:
+        H.harness_compositors, H.list_sessions, H.process_parent, H.process_runtime = saved
+
+
+def test_a_root_in_use_is_not_shared() -> None:
+    """Two running sessions in one root would read each other's runtime, bus
+    and lease files, so a start into a root in use is refused before anything
+    is touched."""
+    require("niri")
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        (root / "session.log").write_text("the other session's")
+        saved = H.harness_compositors
+        H.harness_compositors = lambda: {4242: root}
+        try:
+            H.start_session("niri-harness-selftest-shared-root", "true", root=root,
+                            portal=None, env_overrides={}, timeout=5.0)
+            refused = ""
+        except H.HarnessError as error:
+            refused = str(error)
+        finally:
+            H.harness_compositors = saved
+        check("the start is refused", "belongs to a running session" in refused, refused)
+        check("and the other session's files are left alone",
+              (root / "session.log").read_text() == "the other session's")
+
+
+def test_a_secret_is_never_quoted_back() -> None:
+    import io
+
+    class Stdin:
+        def __init__(self, data: bytes) -> None:
+            self.buffer = io.BytesIO(data)
+
+    saved = sys.stdin
+    try:
+        for data, why in ((b"hunter\xff2", "not UTF-8"), (b"hun\0ter2", "NUL")):
+            sys.stdin = Stdin(data)
+            try:
+                H.read_secret_text()
+                message = ""
+            except H.HarnessError as error:
+                message = str(error)
+            check(f"text that is {why} is refused", bool(message), why)
+            check(f"without quoting it ({why})", "hunter" not in message and "ter2" not in message,
+                  message)
+        sys.stdin = Stdin("pässword\n".encode())
+        check("UTF-8 text is read as it is", H.read_secret_text() == "pässword\n")
+    finally:
+        sys.stdin = saved
+
+
+def portal_prerequisites() -> None:
+    require("niri")
+    require("Xvfb")
+    require("gdbus")
+    require("fusermount3")
+    if not Path("/usr/share/dbus-1/services/org.freedesktop.portal.Documents.service").exists():
+        raise _Skip("the document portal is not installed")
+    if not Path("/dev/fuse").exists():
+        raise _Skip("FUSE is unavailable")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+    except (ImportError, ValueError):
+        raise _Skip("python bindings for GTK 4 are not installed") from None
+
+
+class PortalSessions:
+    """GTK sessions run through the command line, kept apart from the machine.
+
+    Every session gets the scratch directory as its desktop runtime, so its
+    private runtime, and anything `gc` is let loose on, is in there and nowhere
+    near the real one or another agent's sessions.
+    """
+
+    def __init__(self, scratch: Path) -> None:
+        self.scratch = scratch
+        self.base = scratch / "runtime"
+        self.base.mkdir(mode=0o700)
+        self.fixture = scratch / "spinner.py"
+        self.fixture.write_text(SPINNER_FIXTURE)
+        # No NIRI_HARNESS_STATE: records go where the scratch runtime puts
+        # them, so a command run inside a session only finds them if it works
+        # in the desktop's runtime rather than the session's.
+        env = {k: v for k, v in os.environ.items() if k != "NIRI_HARNESS_STATE"}
+        self.env = {**env, "XDG_RUNTIME_DIR": str(self.base)}
+        self.state = self.base / "niri-harness"
+        self.harness = [sys.executable, str(Path(H.__file__).resolve())]
+        self.names: list[str] = []
+        self.apps: list[subprocess.Popen] = []
+
+    def run(self, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+        return subprocess.run(self.harness + list(args), env=self.env, capture_output=True,
+                              text=True, check=False, timeout=timeout)
+
+    def start(self, name: str, *program: str) -> tuple[dict, Path]:
+        """Start a session, run a GTK window in it, and make sure its document
+        portal is mounted.
+
+        The window is started the way agents start applications, with `exec`,
+        in a session whose own program is one that does not exit when the
+        compositor does. That is the order that strands the bus: the sweep
+        finds `dbus-run-session` still waiting on its program and ends it,
+        and the bus daemon it would have taken down on its way out survives.
+        """
+        self.names.append(name)
+        started = self.run("start", "--name", name, "--root", str(self.scratch / name),
+                           "--no-window-wait", *(program or ("sleep", "600")))
+        if started.returncode != 0:
+            raise _Skip(f"the session did not start: {started.stderr[:200]}")
+        record = json.loads((self.state / f"{name}.json").read_text())
+        runtime = H.application_runtime(Path(record["root"]))
+        check(f"{name} has a private runtime inside the scratch runtime",
+              runtime is not None and runtime.parent == self.base, str(runtime))
+        # `--no-window-wait` returns once the compositor is up, which can be
+        # before the session's bus has reported its address.
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not H.session_from_record(record).bus:
+            time.sleep(0.05)
+        self.apps.append(subprocess.Popen(
+            self.harness + ["--session", name, "exec", "--", sys.executable,
+                            str(self.fixture), str(self.scratch / "never")],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+        # GTK starts the portal by itself; asking for the mount point makes the
+        # document portal certain rather than a matter of GTK's version.
+        self.run("--session", name, "exec", "--", "gdbus", "call", "--session",
+                 "--dest", "org.freedesktop.portal.Documents",
+                 "--object-path", "/org/freedesktop/portal/documents",
+                 "--method", "org.freedesktop.portal.Documents.GetMountPoint", timeout=20)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not (
+            runtime / "doc" in H.mounts_under(runtime)
+            and "gvfsd" in program_names(started_in(runtime))
+        ):
+            time.sleep(0.1)
+        check(f"{name}'s document portal is mounted", runtime / "doc" in H.mounts_under(runtime),
+              repr(H.mounts_under(runtime)))
+        return record, runtime
+
+    def stop_all(self) -> None:
+        for name in self.names:
+            self.run("stop", name, timeout=30)
+        for app in self.apps:
+            if app.poll() is None:
+                app.kill()
+            app.wait(timeout=5)
+
+
+def started_in(runtime: Path) -> dict[int, int | None]:
+    """The processes carrying `runtime`, with when each began."""
+    return {pid: H.process_start(pid) for pid in H.runtime_processes().get(runtime, [])}
+
+
+def still_running(processes: dict[int, int | None]) -> list[int]:
+    return [pid for pid, start in processes.items()
+            if start is not None and H.process_start(pid) == start
+            and process_state(pid) not in (None, "Z")]
+
+
+def program_names(processes: dict[int, int | None]) -> set[str]:
+    names = set()
+    for pid in processes:
+        try:
+            names.add(Path(f"/proc/{pid}/comm").read_text().strip())
+        except OSError:
+            pass
+    return names
+
+
+def test_stopping_a_session_ends_the_services_its_bus_started() -> None:
+    """The bus a session's application runs on activates services that outlive it.
+
+    A GTK window starts the document portal, the permission store and gvfs.
+    They are reparented to the service manager but stay in the session's
+    process group, so they used to go only if the sweep could still vouch for
+    the group by its leader. Once the compositor has been reaped - after a
+    crash, or simply when the service manager reaps it before `stop` looks -
+    the group can no longer vouch for them, and they survived along with the
+    bus daemon and FUSE mounts that kept the runtime from being removed.
+
+    The crashed session is stopped from outside, one session from inside
+    through `exec`, and one by its own program, which shares the compositor's
+    process group.
+    """
+    portal_prerequisites()
+    with tempfile.TemporaryDirectory() as scratch:
+        sessions = PortalSessions(Path(scratch))
+        try:
+            trigger = Path(scratch) / "stop-yourself"
+            output = Path(scratch) / "stopped-itself"
+            for name, how in (("niri-harness-selftest-portal-stop", "exec"),
+                              ("niri-harness-selftest-portal-crash", "crash"),
+                              ("niri-harness-selftest-portal-self", "program")):
+                program = ()
+                if how == "program":
+                    # The session's own program shares the compositor's
+                    # process group, which the sweep signals wholesale.
+                    stop_self = " ".join(map(H.shell_quote, [*sessions.harness, "stop", name]))
+                    program = ("sh", "-c", f"while [ ! -e {H.shell_quote(str(trigger))} ];"
+                               f" do sleep 0.1; done; {stop_self} >{H.shell_quote(str(output))} 2>&1")
+                record, runtime = sessions.start(name, *program)
+                services = started_in(runtime)
+                check(f"{name}: the window's bus activated the document portal",
+                      "xdg-document-po" in program_names(services),
+                      str(sorted(program_names(services))))
+                if how == "crash":
+                    os.kill(record["pid"], signal.SIGKILL)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and H.process_start(record["pid"]) is not None:
+                        time.sleep(0.05)
+                    check(f"{name}: its compositor is reaped before stop",
+                          H.process_start(record["pid"]) is None)
+                    stopped = sessions.run("stop", name, timeout=30)
+                elif how == "program":
+                    trigger.touch()
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline and (sessions.state / f"{name}.json").exists():
+                        time.sleep(0.1)
+                    time.sleep(0.5)
+                    text = output.read_text() if output.exists() else ""
+                    stopped = subprocess.CompletedProcess(
+                        [], 0 if f"{name} stopped" in text else 1, text, text)
+                    check(f"{name}: its record is removed",
+                          not (sessions.state / f"{name}.json").exists())
+                else:
+                    # From inside, as a script run through `exec` would: it
+                    # carries the runtime too, and must not end itself.
+                    stopped = sessions.run("--session", name, "exec", "--", *sessions.harness,
+                                           "stop", name, timeout=30)
+                check(f"{name}: the session stops", stopped.returncode == 0,
+                      stopped.stderr[-300:])
+                survivors = still_running(services)
+                check(f"{name}: nothing it started is still running", not survivors,
+                      str(sorted(program_names({p: services[p] for p in survivors}))))
+                check(f"{name}: nothing carries its runtime any more",
+                      not H.runtime_processes().get(runtime))
+                check(f"{name}: none of its filesystems are still mounted",
+                      not H.mounts_under(runtime), repr(H.mounts_under(runtime)))
+                check(f"{name}: its runtime is removed", not runtime.exists(), str(runtime))
+                check(f"{name}: stopping reports no retained runtime",
+                      "retained" not in stopped.stderr, stopped.stderr[-300:])
+        finally:
+            sessions.stop_all()
+
+
+def quiet_for(paths: list[Path], seconds: float, timeout: float = 30.0) -> bool:
+    """Wait until none of `paths` has changed for `seconds`, so that `gc`'s
+    grace for recently changed runtimes cannot be what decides the outcome."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ages = []
+        for path in paths:
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            ages.append(time.time() - max(info.st_mtime, info.st_ctime))
+        if all(age > seconds for age in ages):
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def test_gc_clears_what_dead_sessions_left_and_keeps_live_ones() -> None:
+    """`gc` removes a crashed session's services, mounts and runtime, and never
+    a live session's.
+
+    `gc` is run with a state directory of its own, as another agent's would
+    be, so neither session's record can speak for it. The crashed session's
+    compositor was killed outright, leaving only its processes. The live one
+    has lost its program, and with it the bus, so nothing carrying its runtime
+    descends from its compositor any more: what keeps it is that its compositor
+    is running and its root names that runtime.
+    """
+    portal_prerequisites()
+    with tempfile.TemporaryDirectory() as scratch:
+        sessions = PortalSessions(Path(scratch))
+        elsewhere = {**sessions.env, "NIRI_HARNESS_STATE": str(Path(scratch) / "other-state")}
+
+        def gc(*options: str) -> dict:
+            done = subprocess.run(sessions.harness + ["gc", "--json", "--grace", "0", *options],
+                                  env=elsewhere, capture_output=True, text=True,
+                                  check=False, timeout=60)
+            check(f"gc {' '.join(options)} succeeds".replace("  ", " "), done.returncode == 0,
+                  done.stderr[-300:])
+            return json.loads(done.stdout or "{}")
+
+        try:
+            live_record, live_runtime = sessions.start("niri-harness-selftest-gc-live")
+            dead_record, dead_runtime = sessions.start("niri-harness-selftest-gc-dead")
+
+            compositor = live_record["pid"]
+            for pid in H.runtime_processes().get(live_runtime, []):
+                if H.descends_from(pid, {compositor}) and Path(f"/proc/{pid}/comm").read_text().strip() == "sleep":
+                    os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and any(
+                H.descends_from(pid, {compositor})
+                for pid in H.runtime_processes().get(live_runtime, [])
+            ):
+                time.sleep(0.1)
+            check("nothing in the live session's runtime descends from its compositor",
+                  not any(H.descends_from(pid, {compositor})
+                          for pid in H.runtime_processes().get(live_runtime, [])))
+
+            os.kill(dead_record["pid"], signal.SIGKILL)
+            leftovers = started_in(dead_runtime)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and H.process_start(dead_record["pid"]) is not None:
+                time.sleep(0.05)
+            check("both runtimes have been left alone long enough to be judged on evidence",
+                  quiet_for([live_runtime, dead_runtime], H.GC_MIN_GRACE + 0.5))
+            check("the crash leaves its document portal behind",
+                  "xdg-document-po" in program_names({p: None for p in still_running(leftovers)}),
+                  str(sorted(program_names({p: None for p in still_running(leftovers)}))))
+
+            counted = gc("--dry-run")
+            check("a dry run counts the dead runtime and keeps the live one",
+                  counted.get("runtimes") == 1 and counted.get("kept") == 1, str(counted))
+            check("a dry run touches nothing",
+                  "xdg-document-po" in program_names({p: None for p in still_running(leftovers)})
+                  and dead_runtime / "doc" in H.mounts_under(dead_runtime))
+
+            summary = gc()
+            check("gc reports the dead runtime removed",
+                  summary.get("runtimes") == 1 and summary.get("kept") == 1, str(summary))
+            survivors = still_running(leftovers)
+            check("the dead session's processes are gone", not survivors,
+                  str(sorted(program_names({p: None for p in survivors}))))
+            check("the dead session's mounts are gone", not H.mounts_under(dead_runtime),
+                  repr(H.mounts_under(dead_runtime)))
+            check("the dead session's runtime is removed", not dead_runtime.exists())
+
+            check("the live session's runtime is kept", live_runtime.is_dir())
+            check("the live session's compositor is untouched",
+                  H.process_start(compositor) == live_record.get("pid_start"))
+            listed = sessions.run("list", "--json")
+            alive = {row["name"]: row["alive"] for row in json.loads(listed.stdout or "[]")}
+            check("the live session is still live", alive.get("niri-harness-selftest-gc-live"),
+                  listed.stdout)
+            again = gc()
+            check("a second gc finds nothing", again.get("runtimes") == 0, str(again))
+        finally:
+            sessions.stop_all()
+
+
 def main() -> int:
     tests = [
         test_shared_options_are_accepted_either_side_of_the_command,
         test_start_takes_the_program_and_its_arguments_verbatim,
+        test_hover_resolves_a_target_like_click,
+        test_focus_is_returned_only_while_the_session_holds_it,
+        test_a_bus_that_failed_to_start_says_why,
         test_a_session_is_named_after_its_program,
         test_an_action_reports_in_one_line,
         test_an_observation_leads_with_the_window_and_nothing_else,
@@ -1811,17 +2970,30 @@ def main() -> int:
         test_a_nested_widget_collapses_to_the_control_that_can_be_operated,
         test_a_disabled_control_is_refused_only_when_the_state_is_reported,
         test_a_session_does_not_share_the_callers_message_bus,
+        test_private_document_portals_do_not_replace_each_others_mounts,
         test_a_headless_session_maps_nothing_and_is_sized_exactly,
         test_a_declared_control_is_found_without_reading_the_screen,
         test_a_drag_travels_between_its_ends_without_passing_the_origin,
         test_a_tree_that_answers_partly_does_not_hide_the_rest_of_the_screen,
         test_a_menu_named_after_its_button_does_not_hide_its_own_items,
         test_heal_claims_no_repair_it_did_not_make,
+        test_keys_arrive_as_a_physical_keyboard_sends_them,
         test_controls_are_never_taken_from_a_window_other_than_the_one_in_hand,
         test_a_tree_that_cannot_be_used_says_so_instead_of_looking_unfurnished,
+        test_injectors_refuse_to_run_outside_the_harness,
+        test_exec_never_reaches_the_callers_desktop,
         test_a_stale_record_never_signals_a_strangers_process_group,
         test_the_sweep_never_signals_its_own_caller,
         test_stopping_a_session_strands_no_accessibility_processes,
+        test_an_idle_timeout_must_be_a_duration,
+        test_a_runtime_proves_its_own_session_is_running,
+        test_a_runtime_used_below_a_compositor_is_live,
+        test_a_root_in_use_is_not_shared,
+        test_a_secret_is_never_quoted_back,
+        test_an_idle_session_stops_drawing_until_it_is_used_again,
+        test_an_application_started_with_exec_lets_the_session_sleep,
+        test_stopping_a_session_ends_the_services_its_bus_started,
+        test_gc_clears_what_dead_sessions_left_and_keeps_live_ones,
     ]
     only = sys.argv[1] if len(sys.argv) > 1 else None
     for test in tests:
