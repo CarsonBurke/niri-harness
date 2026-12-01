@@ -2572,6 +2572,10 @@ def test_a_runtime_proves_its_own_session_is_running() -> None:
                 H.remove_runtime(outside)
                 check("a runtime outside the desktop's runtime is never removed",
                       outside.exists())
+            unmarked = base / "nh-Unmarke1"
+            unmarked.mkdir()
+            H.remove_runtime(unmarked)
+            check("nor is one without the harness's marker", unmarked.exists())
             os.close(fd)
         finally:
             if previous is None:

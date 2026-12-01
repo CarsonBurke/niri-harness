@@ -572,6 +572,8 @@ def remove_runtime(
     runtime: Path,
     pids: list[int] | None = None,
     live: set[Path] | None = None,
+    *,
+    recorded: bool = False,
 ) -> RuntimeCleanup:
     """End what was started in a private runtime, unmount it and delete it.
 
@@ -590,6 +592,11 @@ def remove_runtime(
     # Only where this harness makes runtimes: a damaged record naming some
     # other `nh-` directory is not one.
     if not is_private_runtime(runtime) or runtime.parent != runtime_base():
+        return result
+    # A directory without the marker is another tool's, unless the session
+    # being stopped recorded it (older sessions made none). One already gone
+    # leaves only processes still carrying its name, which nothing else uses.
+    if runtime.exists() and not recorded and not (runtime / LIVE_MARKER).is_file():
         return result
     if pids is None or live is None:
         by_runtime = runtime_processes()
@@ -1253,8 +1260,11 @@ def start_session(
     if portal:
         configure_portal(portal, root, env_overrides)
     runtime: Path | None = None
-    # The runtime's lock, until the compositor holds it: `launch_session`
-    # closes this copy once the compositor is started and clears the slot.
+    # The runtime's lock, until the compositor holds it. Children niri spawns
+    # other than the launcher inherit it too; one that outlived niri would
+    # keep the runtime looking in use, which leaks a directory, never a kill.
+    # `launch_session` closes this copy once the compositor is started and
+    # clears the slot.
     lock: list[int | None] = [None]
     try:
         if not host_bus:
@@ -1774,7 +1784,7 @@ def stop_session(session: Session, *, timeout: float = 10.0) -> str:
         )
         stop_xvfb(session)
         if runtime := session.runtime:
-            remove_runtime(runtime)
+            remove_runtime(runtime, recorded=True)
         session_file(session.name).unlink(missing_ok=True)
 
 
