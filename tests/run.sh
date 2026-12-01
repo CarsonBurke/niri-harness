@@ -10,4 +10,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export NIRI_HARNESS_STATE="${TMPDIR:-/tmp}/niri-harness-selftest-state"
 rm -rf "$NIRI_HARNESS_STATE"
 
-exec python3 "$root/tests/selftest.py" "$@"
+# The interpreter the harness itself runs under (see its first line), so the
+# test sees the same modules: a project-local python3 from mise or a
+# virtualenv may lack Pillow, NumPy or PyGObject.
+exec /usr/bin/python3 "$root/tests/selftest.py" "$@"

@@ -49,7 +49,7 @@ niri-harness replaces that loop with:
 
 - Linux with [niri](https://github.com/YaLTeR/niri) installed. You do not need
   to be running niri as your desktop.
-- Python 3.11+ with [Pillow](https://python-pillow.org/) and NumPy
+- The system Python 3.11+ at `/usr/bin/python3` with [Pillow](https://python-pillow.org/) and NumPy; the script runs that interpreter directly, so a project-local Python from mise or a virtualenv cannot replace it
 - `tesseract`, `grim`, `wtype`, `Xvfb`, and `dbus-run-session` (from dbus)
 - To build: `make`, `curl`, a C compiler, `pkg-config`, `wayland-scanner`, and the
   `wayland-client` and `xkbcommon` development headers
