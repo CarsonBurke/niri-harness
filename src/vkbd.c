@@ -721,6 +721,25 @@ static char *read_stdin_text(void) {
   return buf;
 }
 
+// Keys an application reading physical codes might act on beyond the page:
+// power, sleep and session keys, brightness and radio switches. Never lent.
+static int session_key(xkb_keysym_t sym) {
+  static const xkb_keysym_t keys[] = {
+      XKB_KEY_XF86MonBrightnessUp, XKB_KEY_XF86MonBrightnessDown, XKB_KEY_XF86KbdLightOnOff,
+      XKB_KEY_XF86KbdBrightnessUp, XKB_KEY_XF86KbdBrightnessDown, XKB_KEY_XF86Standby,
+      XKB_KEY_XF86PowerDown, XKB_KEY_XF86PowerOff, XKB_KEY_XF86WakeUp, XKB_KEY_XF86Eject,
+      XKB_KEY_XF86ScreenSaver, XKB_KEY_XF86Sleep, XKB_KEY_XF86LogOff, XKB_KEY_XF86Suspend,
+      XKB_KEY_XF86Hibernate, XKB_KEY_XF86TouchpadToggle, XKB_KEY_XF86RFKill,
+      XKB_KEY_XF86Display, XKB_KEY_XF86Battery, XKB_KEY_XF86WLAN, XKB_KEY_XF86Bluetooth,
+  };
+  for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+    if (sym == keys[i]) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 // Whether every keysym on a key is a media or launcher key or F13 and above,
 // and none of them is one that `units` presses.
 static int borrowable(struct xkb_keymap *keymap, xkb_keycode_t code, const struct unit *units,
@@ -734,7 +753,8 @@ static int borrowable(struct xkb_keymap *keymap, xkb_keycode_t code, const struc
       int count = xkb_keymap_key_get_syms_by_level(keymap, code, layout, level, &syms);
       for (int i = 0; i < count; i++) {
         xkb_keysym_t sym = syms[i];
-        if (!((sym >= 0x1008ff00 && sym <= 0x1008ffff) || (sym >= XKB_KEY_F13 && sym <= XKB_KEY_F35))) {
+        if (!((sym >= 0x1008ff00 && sym <= 0x1008ffff) || (sym >= XKB_KEY_F13 && sym <= XKB_KEY_F35)) ||
+            session_key(sym)) {
           return 0;
         }
         for (size_t u = 0; u < unit_count; u++) {
