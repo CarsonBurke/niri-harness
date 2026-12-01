@@ -2314,6 +2314,180 @@ app.run([])
 """
 
 
+def test_an_idle_session_stops_drawing_until_it_is_used_again() -> None:
+    """A spinner nobody is watching must not keep the compositor drawing.
+
+    Nothing paces a headless session, so an animating client keeps the
+    compositor compositing whole frames as fast as it can. Measured with this
+    fixture, that is several CPUs, for as long as the session lives. An idle
+    session is put to sleep, and the next command wakes it and sees what the
+    application drew in the meantime.
+    """
+    require("niri")
+    require("Xvfb")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+    except (ImportError, ValueError):
+        raise _Skip("python bindings for GTK 4 are not installed") from None
+
+    idle = 1.5
+    with tempfile.TemporaryDirectory() as scratch:
+        fixture = Path(scratch) / "spinner.py"
+        fixture.write_text(SPINNER_FIXTURE)
+        trigger = Path(scratch) / "finish"
+        session = H.start_session(
+            "niri-harness-selftest-idle",
+            f"exec {sys.executable} {fixture} {trigger}",
+            root=Path(scratch) / "run",
+            portal=None,
+            env_overrides={},
+            timeout=90.0,
+            idle_timeout=idle,
+        )
+        try:
+            comm = Path(f"/proc/{session.pid}/comm").read_text().strip()
+            check("the compositor is not named like the desktop's",
+                  comm == H.NESTED_COMPOSITOR_NAME, comm)
+            check("the session records how long it may idle",
+                  H.load_session(session.name).idle_timeout == idle,
+                  str(H.load_session(session.name).idle_timeout))
+
+            lease = H.take_lease(session)
+            try:
+                time.sleep(idle * 3)
+                check("a command in progress keeps it awake",
+                      not H.asleep_marker(session).exists())
+            finally:
+                H.release_lease(lease)
+
+            deadline = time.monotonic() + idle + 10.0
+            while time.monotonic() < deadline and not H.asleep_marker(session).exists():
+                time.sleep(0.2)
+            check("left alone, it goes to sleep", H.asleep_marker(session).exists())
+            cpu = H.session_cpu([session], interval=2.0).get(session.name)
+            check("and then costs next to nothing", cpu is not None and cpu < 15.0,
+                  f"{cpu}% of a CPU")
+
+            trigger.touch()
+            time.sleep(0.3)
+            with H.session_awake(session):
+                check("the next command wakes it",
+                      not H.asleep_marker(session).exists())
+                words = " ".join(r.text for r in H.ocr_runs(H.capture_frame(session)))
+                check("and sees what the application drew while it slept",
+                      "Finished" in words, words[:120])
+        finally:
+            H.stop_session(session)
+
+
+def test_an_application_started_with_exec_lets_the_session_sleep() -> None:
+    """`exec` is how applications get started in a session, so it must not
+    keep the session drawing for as long as the application lives.
+
+    It used to hand its activity lease to the program, and a long-lived app,
+    or the runner that starts one, then held the session awake forever: the
+    stuck-spinner cost that going to sleep exists to remove. `--keep-awake`
+    still hands the lease over, for a program that needs current frames.
+    """
+    require("niri")
+    require("Xvfb")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+    except (ImportError, ValueError):
+        raise _Skip("python bindings for GTK 4 are not installed") from None
+
+    idle = 1.5
+    with tempfile.TemporaryDirectory() as scratch:
+        fixture = Path(scratch) / "spinner.py"
+        fixture.write_text(SPINNER_FIXTURE)
+        session = H.start_session(
+            "niri-harness-selftest-exec-idle",
+            "exec sleep 600",
+            root=Path(scratch) / "run",
+            portal=None,
+            env_overrides={},
+            timeout=60.0,
+            expect_window=False,
+            idle_timeout=idle,
+        )
+        harness = [sys.executable, str(ROOT / "bin" / "niri-harness"),
+                   "--session", session.name, "exec"]
+        started: list[subprocess.Popen] = []
+
+        def run_app(*options: str) -> subprocess.Popen:
+            app = subprocess.Popen(
+                harness + list(options) + ["--", sys.executable, str(fixture),
+                                           str(Path(scratch) / "never")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            started.append(app)
+            H.wait_window(session, timeout=60.0)
+            return app
+
+        def holds_lease(pid: int) -> bool:
+            lease = str(H.lease_path(session).resolve())
+            try:
+                return any(
+                    os.path.realpath(fd) == lease
+                    for fd in (str(f) for f in Path(f"/proc/{pid}/fd").iterdir())
+                )
+            except OSError:
+                return False
+
+        def asleep_within(seconds: float) -> bool:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if H.asleep_marker(session).exists():
+                    return True
+                time.sleep(0.2)
+            return False
+
+        try:
+            app = run_app()
+            check("the application keeps no hold on the session",
+                  not holds_lease(app.pid))
+            check("so the session sleeps while it is still running",
+                  asleep_within(idle + 10.0) and app.poll() is None)
+            cpu = H.session_cpu([session], interval=2.0).get(session.name)
+            check("and the spinner costs next to nothing", cpu is not None and cpu < 15.0,
+                  f"{cpu}% of a CPU")
+            app.terminate()
+            app.wait(timeout=10)
+            # Otherwise the next wait for a window could find this one, before
+            # the next program has even started.
+            deadline = time.monotonic() + 10.0
+            while H.windows(session) and time.monotonic() < deadline:
+                time.sleep(0.1)
+
+            with H.session_awake(session):
+                pass
+            kept = run_app("--keep-awake")
+            check("--keep-awake hands the program the lease", holds_lease(kept.pid))
+            check("and the session stays awake while it runs",
+                  not asleep_within(idle * 3) and kept.poll() is None)
+        finally:
+            for app in started:
+                if app.poll() is None:
+                    app.terminate()
+                    app.wait(timeout=10)
+            H.stop_session(session)
+
+
+def test_an_idle_timeout_must_be_a_duration() -> None:
+    refused = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "niri-harness"), "start",
+         "--idle-timeout", "-1", "true"],
+        capture_output=True, text=True, check=False,
+    )
+    check("a negative idle timeout is refused before anything starts",
+          refused.returncode != 0 and "--idle-timeout" in refused.stderr,
+          refused.stderr.strip()[:120])
+
+
 def portal_prerequisites() -> None:
     require("niri")
     require("Xvfb")
@@ -2649,6 +2823,9 @@ def main() -> int:
         test_a_stale_record_never_signals_a_strangers_process_group,
         test_the_sweep_never_signals_its_own_caller,
         test_stopping_a_session_strands_no_accessibility_processes,
+        test_an_idle_timeout_must_be_a_duration,
+        test_an_idle_session_stops_drawing_until_it_is_used_again,
+        test_an_application_started_with_exec_lets_the_session_sleep,
         test_stopping_a_session_ends_the_services_its_bus_started,
         test_gc_clears_what_dead_sessions_left_and_keeps_live_ones,
     ]

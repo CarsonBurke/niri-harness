@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import json
 import math
 import os
@@ -37,6 +38,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from io import BytesIO
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,6 +89,21 @@ PAINTED_MIN_VARIETY = 0.02
 # Two frames this close are treated as the same settled frame. Screenshots of
 # an idle window still differ by a few pixels: a blinking caret, a clock.
 STABLE_MAX_DIFF_FRACTION = 0.002
+
+# Seconds without a harness command before a headless session stops drawing.
+# See "idle sessions" below for why.
+DEFAULT_IDLE_TIMEOUT = 10.0
+
+# The process name a headless session's compositor runs under. Priority
+# daemons such as ananicy-cpp pick out the desktop compositor by its process
+# name and raise its priority (CachyOS ships `niri` as LowLatency_RT, nice
+# -12). A nested test compositor under that name can be given the same boost,
+# and when it draws flat out it then preempts the caller's own builds. Under
+# its own name it keeps the caller's priority instead.
+NESTED_COMPOSITOR_NAME = "niri-nested"
+
+# llvmpipe rasterizer threads for a headless session's compositor.
+HEADLESS_RASTER_THREADS = 2
 
 # Settling and change detection sample a strided grid rather than every pixel,
 # so they never needed a smaller frame - and asking grim for one is a net loss.
@@ -589,6 +606,9 @@ class Session:
     boot: str | None = None
     # What sizing the nested output ended up with, for the start report only.
     fit: str | None = None
+    # Seconds without a harness command after which a headless session stops
+    # drawing, or None when it never does. See `sleep_when_idle`.
+    idle_timeout: float | None = None
 
     @property
     def env(self) -> dict[str, str]:
@@ -656,6 +676,7 @@ def save_session(session: Session) -> None:
                 "pid_start": session.pid_start,
                 "xvfb_start": session.xvfb_start,
                 "boot": session.boot,
+                "idle_timeout": session.idle_timeout,
             },
             indent=2,
         )
@@ -726,6 +747,7 @@ def session_from_record(data: dict) -> Session:
         pid_start=data.get("pid_start"),
         xvfb_start=data.get("xvfb_start"),
         boot=data.get("boot"),
+        idle_timeout=data.get("idle_timeout"),
     )
 
 
@@ -1059,6 +1081,26 @@ def stop_xvfb(session: Session) -> None:
             time.sleep(0.05)
 
 
+def nested_compositor(niri: str) -> str:
+    """A path that runs `niri` under `NESTED_COMPOSITOR_NAME`.
+
+    The kernel names a process after the file it executes, so a symbolic link
+    is enough. It is replaced atomically, because concurrent starts share it.
+    """
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    link = STATE_DIR / NESTED_COMPOSITOR_NAME
+    try:
+        if os.readlink(link) == niri:
+            return str(link)
+    except OSError:
+        pass
+    staging = link.with_name(f".{link.name}.{os.getpid()}")
+    staging.unlink(missing_ok=True)
+    os.symlink(niri, staging)
+    os.replace(staging, link)
+    return str(link)
+
+
 def start_session(
     name: str,
     command: str,
@@ -1071,6 +1113,7 @@ def start_session(
     width: int | None = 1600,
     backend: str = "headless",
     host_bus: bool = False,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
 ) -> Session:
     ensure_built()
     require_tool("niri")
@@ -1107,7 +1150,7 @@ def start_session(
     # against a previous run's screen it would click without complaint.
     for stale in (
         "session.log", "compositor.log", "xvfb.log", "a11y.log", "bus.log",
-        "observed.json", "shots/_observed.png",
+        "observed.json", "shots/_observed.png", "asleep", "idle.log",
     ):
         (root / stale).unlink(missing_ok=True)
     handshake = root / "session.env"
@@ -1160,6 +1203,7 @@ def start_session(
     previous_focus = host_focused_window() if backend == "window" else None
 
     niri_env = dict(os.environ)
+    compositor = require_tool("niri")
     xvfb: subprocess.Popen | None = None
     x_display: str | None = None
     if backend == "headless":
@@ -1184,6 +1228,16 @@ def start_session(
         niri_env.pop("NIRI_SOCKET", None)
         niri_env["DISPLAY"] = x_display
         niri_env["WINIT_X11_SCALE_FACTOR"] = str(scale)
+        # Xvfb has no GPU, so the compositor draws in llvmpipe, which starts a
+        # rasterizer thread per CPU. Nothing paces an awake session (see
+        # "idle sessions"), so those threads stay busy for as long as the
+        # application animates, and several sessions at once take the machine
+        # from the builds. A few threads draw a screenshot-sized output fast
+        # enough; the caller's own setting still wins.
+        niri_env.setdefault("LP_NUM_THREADS", str(HEADLESS_RASTER_THREADS))
+        # Only here: a window session is the one somebody watches, and the
+        # host may tell its compositor apart by name.
+        compositor = nested_compositor(compositor)
 
     # The nested compositor's own output goes to a file, not to DEVNULL: when it
     # dies mid-run the application only reports "Connection reset by peer", and
@@ -1193,7 +1247,7 @@ def start_session(
     xvfb_start = process_start(xvfb.pid) if xvfb else None
     with compositor_log.open("ab") as sink:
         proc = subprocess.Popen(
-            ["niri", "-c", str(session_config), "--", str(launcher)],
+            [compositor, "-c", str(session_config), "--", str(launcher)],
             env=niri_env,
             stdout=sink,
             stderr=subprocess.STDOUT,
@@ -1247,6 +1301,9 @@ def start_session(
                     pid_start=pid_start,
                     xvfb_start=xvfb_start,
                     boot=boot,
+                    idle_timeout=(
+                        idle_timeout if backend == "headless" and idle_timeout else None
+                    ),
                 )
                 save_session(session)
                 # The handshake proves the compositor is up, not the
@@ -1269,6 +1326,7 @@ def start_session(
                 returned = restore_host_focus(previous_focus, proc.pid)
                 if returned:
                     session.fit = f"{session.fit + '; ' if session.fit else ''}{returned}"
+                start_idle_watch(session)
                 return session
         if proc.poll() is not None:
             raise abandon(
@@ -1846,6 +1904,248 @@ def wait_stable(
             return current
         previous = current
     return previous
+
+
+# --------------------------------------------------------------------------
+# idle sessions
+#
+# Nothing paces a headless session. niri's winit backend redraws as soon as a
+# client commits, Xvfb has no vertical blank to wait for, and the client gets
+# its next frame callback as soon as that redraw is done. So an application
+# that animates anything, a spinner or a progress bar, keeps the compositor
+# drawing flat out for as long as the session lives. Each of those frames is a
+# full-output composite in llvmpipe, because the backend never reuses the
+# previous frame. When the client renders on a GPU, llvmpipe also reads its
+# buffer back through a CPU mapping of video memory. Measured with a GTK
+# spinner at 1600x1000, that costs the compositor 5 to 11 CPUs while the
+# application itself uses 1%. A session left behind with a stuck spinner
+# costs that for hours.
+#
+# niri already handles a screen that nobody is looking at. With its monitors
+# powered off it stops rendering and sends frame callbacks once a second, and
+# animating clients slow down to match. So a headless session that goes
+# `idle_timeout` seconds without a harness command is powered off, and the
+# next command powers it back on before it looks at anything. Pointer and key
+# input also wake it, because niri does that itself. A screenshot taken while
+# it is off still shows what the application last drew, at most a second ago.
+
+# How long a command waits, after waking a session, for the application to
+# draw what it would have drawn while awake. It has had a frame callback at
+# least once a second, so this is a frame or two rather than a backlog. An
+# animation never settles, and the wait gives up on it after this long.
+WAKE_SETTLE_TIMEOUT = 1.5
+
+
+def lease_path(session: Session) -> Path:
+    """The file whose locks and modification time track the session's use."""
+    return session.root / "activity.lock"
+
+
+def asleep_marker(session: Session) -> Path:
+    """Present while the session's output has been powered off for idleness."""
+    return session.root / "asleep"
+
+
+def take_lease(session: Session, *, inheritable: bool = False) -> int | None:
+    """Keep the session awake until the returned descriptor is closed.
+
+    Every command holds a shared lock on the lease file and touches it, so the
+    file's modification time is when the session was last used. The idle
+    watcher only powers the output off while it holds the exclusive lock. So it
+    never does that during a command, and a command that starts while it does
+    waits for it, then wakes the session again. `inheritable` hands the lock to
+    a program that `exec` runs, for as long as that program keeps it open.
+
+    A session that is not running needs no lease, and its root may be gone.
+    """
+    if not session.idle_timeout or not session.alive():
+        return None
+    fd = os.open(lease_path(session), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        os.utime(fd)
+        if asleep_marker(session).exists():
+            wake(session)
+        os.set_inheritable(fd, inheritable)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def release_lease(fd: int | None) -> None:
+    """Mark the session as used until now, and let it sleep again."""
+    if fd is None:
+        return
+    try:
+        os.utime(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def session_awake(session: Session):
+    fd = take_lease(session)
+    try:
+        yield
+    finally:
+        release_lease(fd)
+
+
+def set_output_power(session: Session, on: bool) -> bool:
+    """Power the session's output on or off, and say whether niri did it."""
+    action = "power-on-monitors" if on else "power-off-monitors"
+    try:
+        return session.niri("action", action, check=False, timeout=5.0).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def wake(session: Session) -> None:
+    """Power a sleeping session back on, and let the application catch up.
+
+    The marker stays if niri did not answer. The command then goes on to fail
+    or succeed on its own terms, and the next one tries again.
+    """
+    if not set_output_power(session, True):
+        return
+    asleep_marker(session).unlink(missing_ok=True)
+    wait_stable(session, timeout=WAKE_SETTLE_TIMEOUT, settle=0.25)
+
+
+def sleep_when_idle(session: Session) -> None:
+    """Power the session's output off whenever it goes unused, until it ends.
+
+    This runs as a small process of its own, started with the session. It
+    waits on a pidfd for the compositor, so it ends when the session does and
+    never acts on another session that later reuses the name. While the
+    session sleeps, the watcher repeats the power-off once per timeout. That
+    puts the session back to sleep after input that did not come through the
+    harness woke it, for example from a tool run under `env`.
+    """
+    timeout = session.idle_timeout
+    if not timeout:
+        return
+    try:
+        pidfd = os.pidfd_open(session.pid)
+    except OSError:
+        return
+    # Checked after the pidfd is open: a pidfd keeps referring to the process
+    # it was opened for, so once that is shown to be the recorded compositor,
+    # its becoming readable means this session has ended.
+    if not is_recorded_process(session.pid, session.pid_start):
+        os.close(pidfd)
+        return
+
+    def ended(wait: float) -> bool:
+        return bool(select.select([pidfd], [], [], max(wait, 0.0))[0])
+
+    # When a command was last seen holding the lease. A command that runs for
+    # longer than the timeout, such as a long `wait` or a program under
+    # `exec --keep-awake`, leaves the file's time where it started, so this
+    # stands in for the touch it has not made yet.
+    busy_at = 0.0
+    try:
+        while True:
+            try:
+                used_at = lease_path(session).stat().st_mtime
+            except FileNotFoundError:
+                return  # The session's root has gone with the session.
+            remaining = max(used_at, busy_at) + timeout - time.time()
+            if remaining > 0:
+                if ended(remaining):
+                    return
+                continue
+            fd = os.open(lease_path(session), os.O_RDWR | os.O_CLOEXEC)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    busy_at = time.time()
+                    continue
+                # A command may have finished between the check above and the
+                # lock, and it touched the file when it let go.
+                if os.fstat(fd).st_mtime + timeout > time.time():
+                    continue
+                if set_output_power(session, False):
+                    asleep_marker(session).touch()
+            finally:
+                os.close(fd)
+            if ended(timeout):
+                return
+    finally:
+        os.close(pidfd)
+
+
+def start_idle_watch(session: Session) -> None:
+    """Start `sleep_when_idle` for a session, detached from the caller.
+
+    It must not inherit the caller's output: a caller reading `start` through
+    a pipe would otherwise wait for the watcher to exit, not for `start`.
+    """
+    if session.backend != "headless" or not session.idle_timeout:
+        return
+    # Started idle from now, not from whenever a previous run left the file.
+    lease_path(session).touch(mode=0o600)
+    with (session.root / "idle.log").open("ab") as log:
+        subprocess.Popen(
+            [
+                sys.executable, str(Path(__file__).resolve()),
+                "--session", session.name, "_sleep-when-idle", "--pid", str(session.pid),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+            start_new_session=True,
+        )
+
+
+def session_cpu(sessions: list[Session], interval: float = 0.5) -> dict[str, float]:
+    """Each live session's CPU use over `interval`, as a percentage of one CPU.
+
+    A session is everything in its compositor's process group, including the
+    application, and its X server. The group only counts while its leader is
+    still the process the record names. Only processes alive at both samples
+    are counted, so one that exits in between cannot make the sum go negative.
+    """
+    owned = {
+        s.name: s for s in sessions
+        if s.boot == boot_id() and is_recorded_process(s.pid, s.pid_start)
+    }
+    if not owned:
+        return {}
+
+    def sample() -> dict[int, tuple[int, int]]:
+        """Every process's group and CPU ticks so far."""
+        found = {}
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                found[int(entry.name)] = (int(fields[2]), int(fields[11]) + int(fields[12]))
+            except (OSError, IndexError, ValueError):
+                continue
+        return found
+
+    before, began = sample(), time.monotonic()
+    time.sleep(interval)
+    after, ended = sample(), time.monotonic()
+    spent = {
+        pid: (group, ticks - before[pid][1])
+        for pid, (group, ticks) in after.items()
+        if pid in before
+    }
+    hertz = os.sysconf("SC_CLK_TCK")
+    usage = {}
+    for name, s in owned.items():
+        ticks = sum(used for group, used in spent.values() if group == s.pid)
+        if s.xvfb_pid in spent and is_recorded_process(s.xvfb_pid, s.xvfb_start):
+            ticks += spent[s.xvfb_pid][1]
+        usage[name] = round(100.0 * ticks / hertz / (ended - began), 1)
+    return usage
 
 
 # --------------------------------------------------------------------------
@@ -3318,6 +3618,18 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--env", action="append", default=[], metavar="K=V")
     start.add_argument("--timeout", type=float, default=40.0)
     start.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=DEFAULT_IDLE_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            "stop drawing a headless session after this long without a"
+            " harness command, so an animating application costs nothing"
+            " while nobody looks; the next command wakes it. 0 keeps it"
+            f" drawing (default: {DEFAULT_IDLE_TIMEOUT:g})"
+        ),
+    )
+    start.add_argument(
         "--no-window-wait",
         action="store_true",
         help="return as soon as the compositor is up, for a command with no window",
@@ -3332,7 +3644,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    command("list", "list known sessions", "--json")
+    command("list", "list known sessions and the CPU each is using", "--json")
+    # Started by `start` and not meant to be run by hand, so it is not listed.
+    watcher = sub.add_parser("_sleep-when-idle")
+    add_common_options(watcher, "--session", top=False)
+    watcher.add_argument("--pid", type=int, required=True)
     stop = command("stop", "stop a session", "--session", "--json")
     stop.add_argument("name", nargs="?")
     gc_cmd = command(
@@ -3358,7 +3674,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     exec_cmd = command(
         "exec", "run a command in a live session's environment, never the host's",
-        "--session", usage="%(prog)s [--session NAME] -- PROGRAM [ARG...]",
+        "--session", usage="%(prog)s [--session NAME] [--keep-awake] -- PROGRAM [ARG...]",
+    )
+    exec_cmd.add_argument(
+        "--keep-awake",
+        action="store_true",
+        help=(
+            "keep the session drawing for as long as the program, or anything"
+            " that inherits its open files, is alive. Without it the session"
+            " can go to sleep while the program runs, like after any other"
+            " command"
+        ),
     )
     exec_cmd.add_argument("program", nargs=argparse.REMAINDER)
 
@@ -3443,11 +3769,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    lease: int | None = None
     try:
         if args.command in SESSION_COMMANDS:
             return SESSION_COMMANDS[args.command](args)
 
         session = load_session(args.session)
+        if args.command != "logs":
+            # `logs` reads a file and has nothing to look at on the screen.
+            lease = take_lease(session)
         do_heal = not args.no_heal
 
         if args.command == "observe":
@@ -3678,6 +4008,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
+    finally:
+        release_lease(lease)
 
     parser.error(f"unhandled command {args.command!r}")
     return 2
@@ -3729,6 +4061,10 @@ def start_command(args) -> int:
         if not args.width.strip().isdigit():
             raise HarnessError(f"bad --width {args.width!r}; expected pixels or 'host'")
         width = int(args.width)
+    if not math.isfinite(args.idle_timeout) or args.idle_timeout < 0:
+        raise HarnessError(
+            f"bad --idle-timeout {args.idle_timeout:g}; give seconds, or 0 to keep drawing"
+        )
     root = Path(args.root).expanduser().resolve() if args.root else DEFAULT_ROOTS / name
     # Run where the caller is, so `start ./target/debug/app` means what it
     # says. The `cd` is part of the command rather than the launcher so that a
@@ -3747,6 +4083,7 @@ def start_command(args) -> int:
         width=width,
         backend=args.backend,
         host_bus=args.host_bus,
+        idle_timeout=args.idle_timeout,
     )
     started = f"started {name} in {root}"
     if args.no_window_wait:
@@ -3755,7 +4092,8 @@ def start_command(args) -> int:
         return 0
     # `observe` heals, waits and reports whether anything was drawn, so a
     # start needs nothing beyond it.
-    payload = observe(session, window_match=None, do_heal=True, with_text=False)
+    with session_awake(session):
+        payload = observe(session, window_match=None, do_heal=True, with_text=False)
     payload["root"] = str(root)
     if session.fit:
         payload["fit"] = session.fit
@@ -3771,6 +4109,10 @@ def start_command(args) -> int:
 
 
 def list_command(args) -> int:
+    sessions = list_sessions()
+    # Sampled, not averaged over the session's life: what matters is whether
+    # a session is costing anything now, and a long-lived one would hide that.
+    cpu = session_cpu([s for s in sessions if s.alive()])
     rows = [
         {
             "name": s.name,
@@ -3779,11 +4121,24 @@ def list_command(args) -> int:
             "alive": s.alive(),
             "backend": s.backend,
             "root": str(s.root),
+            "cpu_percent": cpu.get(s.name),
+            "asleep": s.alive() and asleep_marker(s).exists(),
+            "idle_timeout": s.idle_timeout,
         }
-        for s in list_sessions()
+        for s in sessions
     ]
+
+    def cpu_column(row: dict) -> str:
+        return "-" if row["cpu_percent"] is None else f"{row['cpu_percent']:.0f}%"
+
+    def state_column(row: dict) -> str:
+        if not row["alive"]:
+            return "dead"
+        return "asleep" if row["asleep"] else "live"
+
     text = "\n".join(
-        f"{r['name']:<16} {'live' if r['alive'] else 'dead'} {r['backend']:<9} {r['root']}"
+        f"{r['name']:<16} {state_column(r):<6} {r['backend']:<9} {cpu_column(r):>5}"
+        f"  {r['root']}"
         for r in rows
     )
     emit(rows, text or "no sessions", as_json=args.json)
@@ -3976,7 +4331,26 @@ def exec_command(args) -> int:
         raise HarnessError("give a command to run, e.g. exec -- niri msg windows")
     if not shutil.which(program[0], path=exec_environment(session, dict(os.environ)).get("PATH")):
         raise HarnessError(f"{program[0]!r} is not a command that can be run")
+    # Woken and settled, so the program starts against current frames. The
+    # lease is then let go rather than handed over: the commonest program run
+    # here is the application itself, or a runner that starts it, and holding
+    # the lease for its whole life would keep the session drawing for as long
+    # as it runs - which is the cost going to sleep exists to avoid. Every later
+    # command wakes the session again. `--keep-awake` hands the lease over
+    # instead, for a program that drives or reads the screen itself and needs
+    # current frames all the way through.
+    lease = take_lease(session, inheritable=args.keep_awake)
+    if not args.keep_awake:
+        release_lease(lease)
     os.execvpe(program[0], program, exec_environment(session, dict(os.environ)))
+
+
+def sleep_when_idle_command(args) -> int:
+    session = load_session(args.session)
+    if session.pid != args.pid:
+        return 0  # Replaced by a newer session of the same name already.
+    sleep_when_idle(session)
+    return 0
 
 
 SESSION_COMMANDS = {
@@ -3986,6 +4360,7 @@ SESSION_COMMANDS = {
     "gc": gc_command,
     "env": env_command,
     "exec": exec_command,
+    "_sleep-when-idle": sleep_when_idle_command,
 }
 
 

@@ -105,8 +105,10 @@ exit status and the end of its output. If it keeps running but never maps one,
 | `--env K=V` | Set an environment variable for the application. Repeatable. |
 | `--no-window-wait` | Return once the compositor is up, for commands that never open a window. |
 | `--timeout SECONDS` | How long to wait for the window (default 40). |
+| `--idle-timeout SECONDS` | Stop drawing a headless session after this long without a harness command (default 10). `0` keeps it drawing. See [Idle sessions](#idle-sessions). |
 
-`list` shows sessions and whether each is live or dead. `stop [NAME]` tears one down. `env [NAME]` prints
+`list` shows sessions, whether each is live, asleep or dead, and how much CPU
+each is using right now. `stop [NAME]` tears one down. `env [NAME]` prints
 `export` lines for the session's `WAYLAND_DISPLAY`, `NIRI_SOCKET`, private
 `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, so you can point your own tools at it:
 `eval "$(niri-harness env)"`. Like every other command, these pick the only
@@ -118,7 +120,11 @@ For scripts, prefer `niri-harness --session NAME exec -- COMMAND [ARG...]`. It
 refuses to run anything unless that session is live, and it removes the
 caller's own `WAYLAND_DISPLAY`, `NIRI_SOCKET`, `DISPLAY`, `XAUTHORITY` and bus
 address instead of layering the session's on top. So a helper whose session
-failed to start fails too, instead of acting on your desktop.
+failed to start fails too, instead of acting on your desktop. It wakes the
+session before the command starts, but does not keep it awake while the command
+runs, so an application started this way still lets the session go to sleep.
+Pass `exec --keep-awake` for a command that reads the screen itself and needs
+current frames the whole time.
 
 Each private bus gets its own runtime directory, with access restricted to your
 user. Its document portal mounts live there, so stopping a nested session cannot
@@ -296,6 +302,42 @@ The nested niri config (`share/nested.kdl`) turns off animations, hot corners,
 gaps and key repeat. Screenshots then show settled frames, the pointer cannot
 open the Overview by accident, and injected keystrokes are not read as held
 keys.
+
+## Idle sessions
+
+Nothing paces a headless session. The nested compositor redraws as soon as
+the application commits a frame, and the X server behind it has no refresh
+to wait for. So an application that animates anything, such as a spinner,
+keeps the compositor drawing whole frames in software as fast as it can. With
+a GTK spinner at 1600x1000, that measured 5 to 11 CPUs for the compositor,
+against 1% for the application, for as long as the session ran.
+
+So a headless session that goes `--idle-timeout` seconds (default 10) without
+a harness command goes to sleep. The harness powers off its output, as a
+desktop does for a screen nobody is looking at. The compositor then stops
+drawing and lets the application draw once a second, which costs close to
+nothing. Every command that looks at or acts on a session wakes it first and
+gives the application a moment to redraw, so `observe`, `shot`, `wait` and the
+actions see what it would have shown had it stayed awake. Pointer and keyboard
+input also wake it.
+
+While it sleeps, a screenshot taken directly with `grim` still works, but it
+can be up to a second behind the application. To drive the session with your
+own tools, run them with `niri-harness exec --keep-awake`, which keeps it awake
+until they exit, along with any background process that inherits their open
+files. Plain `exec` only wakes it, which is right for starting the
+application. `list` shows which sessions are asleep. Pass `--idle-timeout 0`
+to keep a session drawing all the time, for example to record it.
+
+While awake, a headless compositor draws in llvmpipe with two rasterizer
+threads (`LP_NUM_THREADS=2`) instead of one per CPU, which measured about a
+third less CPU on an animating client. Set `LP_NUM_THREADS` before `start` to
+change it.
+
+A headless session's compositor also runs under the process name `niri-nested`. Priority
+daemons such as ananicy-cpp can raise the priority of any process named `niri`,
+taking it for your desktop. Under its own name, a session keeps the priority
+of whoever started it, and never runs ahead of that caller's own builds.
 
 ## Troubleshooting
 
