@@ -154,7 +154,6 @@ static void do_cmd(int argc, char **argv) {
   wl_display_flush(dpy);
 }
 
-
 // Refuse unless niri-harness started us for its own nested display. Run by
 // hand, an injector would type into whatever WAYLAND_DISPLAY the shell
 // inherited, which is often the user's real desktop.
@@ -168,6 +167,9 @@ static void require_harness_target(const char *prog) {
             prog);
     exit(2);
   }
+  // libwayland prefers an inherited socket to WAYLAND_DISPLAY, and that
+  // socket could lead anywhere. Only the display just checked will do.
+  unsetenv("WAYLAND_SOCKET");
 }
 
 int main(int argc, char **argv) {

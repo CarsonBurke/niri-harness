@@ -26,8 +26,9 @@
 // US keymap, sends each key on the keycode that keymap gives it, and presses
 // modifiers as keys of their own, deriving the modifier state from them with
 // xkbcommon exactly as a compositor does for a hardware keyboard. Characters
-// the US layout cannot produce are bound to keys the layout leaves empty, in
-// the same keymap, so non-US text still arrives as the characters asked for.
+// the US layout cannot produce are bound to keys it leaves empty or uses only
+// for media keys, in the same keymap, so non-US text still arrives as the
+// characters asked for.
 //
 // One keymap is uploaded per run, and every key goes over one connection, so a
 // string costs one round trip plus a few milliseconds per key. It injects into
@@ -67,6 +68,10 @@
 
 // Keys pressed together in one chord.
 #define MAX_CHORD_KEYS 8
+
+// Set by -q, for text that must not be repeated, such as a password: errors
+// then count what is wrong with the text instead of quoting it.
+static int quiet = 0;
 
 static struct wl_seat *seat = NULL;
 static struct zwp_virtual_keyboard_manager_v1 *manager = NULL;
@@ -133,7 +138,8 @@ struct injector {
   // The plain US keymap: what every keycode means unless borrowed.
   struct xkb_keymap *base;
   char *base_text;
-  // Keys the US layout leaves empty, free to carry a character it lacks.
+  // Keys free to carry a character the US layout lacks: empty ones, then
+  // media keys this run does not press.
   xkb_keycode_t spare[MAX_X11_KEYCODE];
   size_t spare_count;
 
@@ -521,7 +527,8 @@ static xkb_keysym_t codepoint_keysym(uint32_t codepoint) {
   // Other control characters are not text. Typing them would mean guessing a
   // key - backspace for \b, Escape for \x1b - or sending a keysym no widget
   // reads, so they are refused; `key` presses those keys by name.
-  if ((codepoint < 0x20 && codepoint != '\t' && codepoint != '\r') || codepoint == 0x7f) {
+  if ((codepoint < 0x20 && codepoint != '\t' && codepoint != '\r') ||
+      (codepoint >= 0x7f && codepoint <= 0x9f)) {
     return XKB_KEY_NoSymbol;
   }
   return xkb_utf32_to_keysym(codepoint);
@@ -640,7 +647,9 @@ static int parse_text(const char *text, struct unit **units_out, size_t *count_o
     size_t offset = (size_t)(cursor - (const unsigned char *)text);
     int64_t codepoint = next_codepoint(&cursor);
     if (codepoint < 0) {
-      fprintf(stderr, "vkbd: byte %zu of the text is not UTF-8\n", offset);
+      if (!quiet) {
+        fprintf(stderr, "vkbd: byte %zu of the text is not UTF-8\n", offset);
+      }
       // The rest of the broken sequence is the same one bad character.
       do {
         cursor++;
@@ -654,7 +663,9 @@ static int parse_text(const char *text, struct unit **units_out, size_t *count_o
     }
     xkb_keysym_t sym = codepoint_keysym((uint32_t)codepoint);
     if (sym == XKB_KEY_NoSymbol) {
-      fprintf(stderr, "vkbd: no keysym produces U+%04X\n", (unsigned)codepoint);
+      if (!quiet) {
+        fprintf(stderr, "vkbd: no keysym produces U+%04X\n", (unsigned)codepoint);
+      }
       bad++;
       continue;
     }
@@ -675,6 +686,8 @@ static int parse_text(const char *text, struct unit **units_out, size_t *count_o
 }
 
 // "-" reads the text from stdin, which keeps secrets out of the process list.
+// A NUL would end the text early and type only what came before it, and a read
+// error would type part of it, so both refuse the whole text instead.
 static char *read_stdin_text(void) {
   size_t cap = 256, len = 0;
   char *buf = malloc(cap);
@@ -694,17 +707,56 @@ static char *read_stdin_text(void) {
       cap *= 2;
     }
   }
+  if (ferror(stdin)) {
+    fprintf(stderr, "vkbd: cannot read the text from stdin\n");
+    free(buf);
+    return NULL;
+  }
   buf[len] = '\0';
+  if (strlen(buf) != len) {
+    fprintf(stderr, "vkbd: the text on stdin contains a NUL byte\n");
+    free(buf);
+    return NULL;
+  }
   return buf;
+}
+
+// Whether every keysym on a key is a media or launcher key or F13 and above,
+// and none of them is one that `units` presses.
+static int borrowable(struct xkb_keymap *keymap, xkb_keycode_t code, const struct unit *units,
+                      size_t unit_count) {
+  int any = 0;
+  xkb_layout_index_t layouts = xkb_keymap_num_layouts_for_key(keymap, code);
+  for (xkb_layout_index_t layout = 0; layout < layouts; layout++) {
+    xkb_level_index_t levels = xkb_keymap_num_levels_for_key(keymap, code, layout);
+    for (xkb_level_index_t level = 0; level < levels; level++) {
+      const xkb_keysym_t *syms = NULL;
+      int count = xkb_keymap_key_get_syms_by_level(keymap, code, layout, level, &syms);
+      for (int i = 0; i < count; i++) {
+        xkb_keysym_t sym = syms[i];
+        if (!((sym >= 0x1008ff00 && sym <= 0x1008ffff) || (sym >= XKB_KEY_F13 && sym <= XKB_KEY_F35))) {
+          return 0;
+        }
+        for (size_t u = 0; u < unit_count; u++) {
+          for (size_t k = 0; k < units[u].count; k++) {
+            if (units[u].syms[k] == sym) {
+              return 0;
+            }
+          }
+        }
+        any = 1;
+      }
+    }
+  }
+  return any;
 }
 
 static int usage(void) {
   fprintf(stderr,
-          "usage: vkbd [-d MS] [--] TEXT|-\n"
+          "usage: vkbd [-d MS] [-q] [--] TEXT|-\n"
           "       vkbd [-d MS] [-g MS] -k CHORD...\n");
   return 2;
 }
-
 
 // Refuse unless niri-harness started us for its own nested display. Run by
 // hand, an injector would type into whatever WAYLAND_DISPLAY the shell
@@ -719,6 +771,9 @@ static void require_harness_target(const char *prog) {
             prog);
     exit(2);
   }
+  // libwayland prefers an inherited socket to WAYLAND_DISPLAY, and that
+  // socket could lead anywhere. Only the display just checked will do.
+  unsetenv("WAYLAND_SOCKET");
 }
 
 int main(int argc, char **argv) {
@@ -746,6 +801,9 @@ int main(int argc, char **argv) {
       }
       *(argv[argi][1] == 'd' ? &delay_ms : &gap_ms) = (unsigned)ms;
       argi += 2;
+    } else if (!strcmp(argv[argi], "-q")) {
+      quiet = 1;
+      argi++;
     } else if (!strcmp(argv[argi], "-k")) {
       chords = 1;
       argi++;
@@ -815,10 +873,20 @@ int main(int argc, char **argv) {
   xkb_state_update_key(probe, in.numlock_key, XKB_KEY_UP);
   in.numlock_mask = xkb_state_serialize_mods(probe, XKB_STATE_MODS_LOCKED);
   xkb_state_unref(probe);
-  for (xkb_keycode_t code = xkb_keymap_min_keycode(in.base);
-       code <= MAX_X11_KEYCODE && code <= xkb_keymap_max_keycode(in.base); code++) {
-    if (xkb_keymap_key_get_name(in.base, code) && xkb_keymap_num_layouts_for_key(in.base, code) == 0) {
-      in.spare[in.spare_count++] = code;
+  // Keys the layout leaves empty go first. After them come keys that only
+  // carry media and launcher keysyms or F13 and above, which nothing typed
+  // here uses; borrowing them too means non-US text rarely needs more than
+  // one keymap. A key the command itself presses is never borrowed.
+  for (int borrowing = 0; borrowing < 2; borrowing++) {
+    for (xkb_keycode_t code = xkb_keymap_min_keycode(in.base);
+         code <= MAX_X11_KEYCODE && code <= xkb_keymap_max_keycode(in.base); code++) {
+      if (!xkb_keymap_key_get_name(in.base, code)) {
+        continue;
+      }
+      int empty = xkb_keymap_num_layouts_for_key(in.base, code) == 0;
+      if (borrowing ? !empty && borrowable(in.base, code, units, unit_count) : empty) {
+        in.spare[in.spare_count++] = code;
+      }
     }
   }
   for (size_t i = 0; i < unit_count; i++) {
@@ -827,7 +895,8 @@ int main(int argc, char **argv) {
       missing += !in_base(&in, units[i].syms[k]);
     }
     if (missing > in.spare_count) {
-      fprintf(stderr, "vkbd: chord %s needs more keys than the keymap can lend\n", units[i].source);
+      fprintf(stderr, "vkbd: %s%s needs more keys than the keymap can lend\n",
+              units[i].source ? "chord " : "the text", units[i].source ? units[i].source : "");
       return 1;
     }
     // One key cannot be pressed as two of its levels at once: 1+exclam would
