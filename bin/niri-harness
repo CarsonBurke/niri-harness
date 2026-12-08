@@ -912,8 +912,12 @@ def a11y_preamble(root: Path) -> str:
     log = shell_quote(str(root / "a11y.log"))
     return (
         f"{launcher} --launch-immediately >>{log} 2>&1 &\n"
-        "sleep 0.5\n"
+        f"gdbus wait --session --timeout 3 org.a11y.Bus >>{log} 2>&1 || sleep 0.5\n"
         f"{registry} >>{log} 2>&1 &\n"
+        # AccessKit waits for ScreenReaderEnabled, even on a running AT-SPI bus.
+        f"gdbus call --session --timeout 3 --dest org.a11y.Bus "
+        f"--object-path /org/a11y/bus --method org.freedesktop.DBus.Properties.Set "
+        f"org.a11y.Status ScreenReaderEnabled '<true>' >>{log} 2>&1 || :\n"
         # Toolkits consult these before they will talk to the bus at all.
         "export GTK_A11Y=atspi QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1\n"
         "export GNOME_ACCESSIBILITY=1\n"
@@ -2356,10 +2360,10 @@ def _read_tile_once(scaled_path: str, min_confidence: float) -> list[dict]:
             },
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=120,
+            timeout=15,
         )
     except subprocess.TimeoutExpired:
-        return []
+        raise HarnessError("OCR did not finish reading a tile within 15 seconds") from None
 
     found: list[dict] = []
     for line in proc.stdout.decode(errors="replace").splitlines()[1:]:
@@ -3052,26 +3056,40 @@ def merge_runs(runs: list[TextRun]) -> list[TextRun]:
     "Open repository", not "Open", and the centre of the whole label is
     a far better click target than the centre of its first word.
     """
-    ordered = sorted(runs, key=lambda r: (r.y // 8, r.x))
-    merged: list[TextRun] = []
-    for run_ in ordered:
-        if merged:
-            last = merged[-1]
-            same_line = abs((last.y + last.height // 2) - (run_.y + run_.height // 2)) <= max(
-                6, last.height // 2
-            )
-            gap = run_.x - (last.x + last.width)
-            if same_line and 0 <= gap <= max(14, last.height):
-                right = max(last.x + last.width, run_.x + run_.width)
-                bottom = max(last.y + last.height, run_.y + run_.height)
-                last.text = f"{last.text} {run_.text}"
-                last.x = min(last.x, run_.x)
-                last.y = min(last.y, run_.y)
-                last.width = right - last.x
-                last.height = bottom - last.y
-                last.confidence = min(last.confidence, run_.confidence)
+    # Compare individual word boxes rather than the bounding box of the
+    # entire line. Capitals, ascenders and descenders shift the top of a
+    # word even when both words share a baseline.
+    lines: list[list[TextRun]] = []
+    for word in sorted(runs, key=lambda r: (r.x, r.y)):
+        adjacent = []
+        for line in lines:
+            previous = line[-1]
+            gap = word.x - (previous.x + previous.width)
+            if not 0 <= gap <= max(14, previous.height, word.height):
                 continue
-        merged.append(run_)
+            _, center_y = word.center
+            _, previous_y = previous.center
+            offset = abs(center_y - previous_y)
+            overlap = min(previous.y + previous.height, word.y + word.height) - max(previous.y, word.y)
+            if overlap * 2 >= min(previous.height, word.height):
+                adjacent.append(((offset, gap), line))
+        if adjacent:
+            min(adjacent, key=lambda entry: entry[0])[1].append(word)
+        else:
+            lines.append([word])
+
+    merged = []
+    for line in lines:
+        left = line[0].x
+        top = min(word.y for word in line)
+        right = line[-1].x + line[-1].width
+        bottom = max(word.y + word.height for word in line)
+        merged.append(TextRun(
+            ref="", text=" ".join(word.text for word in line),
+            x=left, y=top, width=right - left, height=bottom - top,
+            confidence=min(word.confidence for word in line),
+        ))
+    merged.sort(key=lambda r: (r.y, r.x))
     for index, run_ in enumerate(merged, start=1):
         run_.ref = f"t{index}"
     return merged
@@ -3238,6 +3256,19 @@ def fresh_runs(
     return runs
 
 
+def nearest_labels(runs: list[TextRun], target: str) -> str:
+    """Rank diagnostic suggestions without using them to choose a click."""
+    from difflib import SequenceMatcher
+
+    query = target.casefold()
+    ranked = sorted(
+        runs,
+        key=lambda run: SequenceMatcher(None, query, run.text.casefold()).ratio(),
+        reverse=True,
+    )
+    return ", ".join(f"{run.ref}@{run.x},{run.y} {run.text!r}" for run in ranked[:6]) or "none"
+
+
 def resolve_target(
     session: Session,
     target: str,
@@ -3275,8 +3306,9 @@ def resolve_target(
 
     candidates = match_runs(runs, target)
     if not candidates:
-        visible = ", ".join(repr(r.text) for r in runs[:40])
-        raise HarnessError(f"no visible text matching {target!r}; visible: {visible}")
+        raise HarnessError(
+            f"no visible text matching {target!r}; nearest: {nearest_labels(runs, target)}"
+        )
     # `match_runs` answers with exact matches or with substring matches and
     # never mixes the two, so any one candidate settles which kind these are.
     exact = candidates[0].text.lower() == target.lower()
@@ -4107,6 +4139,7 @@ def main(argv: list[str] | None = None) -> int:
             deadline = time.monotonic() + args.timeout
             lowered = args.text.lower()
             first = True
+            runs: list[TextRun] = []
             while time.monotonic() < deadline:
                 # Naming the target is what makes `--gone` trustworthy: the
                 # tree answering without it is not evidence of absence, and
@@ -4147,7 +4180,8 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.5)
             raise HarnessError(
                 f"{args.text!r} was still "
-                f"{'present' if args.gone else 'absent'} after {args.timeout:g}s"
+                f"{'present' if args.gone else 'absent'} after {args.timeout:g}s;"
+                f" nearest: {nearest_labels(runs, args.text)}"
             )
 
         if args.command == "logs":
