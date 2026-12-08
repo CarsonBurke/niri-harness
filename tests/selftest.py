@@ -114,6 +114,47 @@ def test_words_on_one_baseline_become_one_label() -> None:
     check("distant columns kept apart", len(columns) == 2, f"got {[r.text for r in columns]}")
 
 
+def test_ocr_words_crossing_sort_buckets_still_match_a_phrase() -> None:
+    runs = [
+        run_at("Long", 10, 111),
+        run_at("Other", 12, 128),
+        run_at("chat", 54, 117, height=6),
+        run_at("title", 100, 112),
+        run_at("row", 55, 129),
+    ]
+    merged = H.merge_runs(runs)
+    check("words matched in their own line",
+          [run.text for run in merged] == ["Long chat title", "Other row"], repr(merged))
+    point = H.resolve_target(None, "Long chat title", fresh=True, runs=merged)
+    check("phrase resolves to the whole title", point[:2] == merged[0].center, repr(point))
+
+
+def test_missing_text_suggests_nearest_visible_labels_without_clicking() -> None:
+    runs = [run_at("Unrelated", 10, i * 20) for i in range(45)]
+    near = run_at("Open reposltory", 20, 500)
+    near.ref = "t46"
+    runs.append(near)
+    try:
+        H.resolve_target(None, "Open repository", fresh=True, runs=runs)
+    except H.HarnessError as error:
+        check("nearest spelling and location shown",
+              "nearest: t46@20,500 'Open reposltory'" in str(error), str(error))
+    else:
+        check("a near match must not click", False)
+
+
+def test_an_ocr_timeout_is_not_an_empty_scan() -> None:
+    from unittest.mock import patch
+
+    with patch.object(H.subprocess, "run", side_effect=subprocess.TimeoutExpired("tesseract", 15)):
+        try:
+            H._read_tile_once("unused", 45)
+        except H.HarnessError as error:
+            check("timeout names OCR", "OCR did not finish" in str(error), str(error))
+        else:
+            check("timeout must not prove a label absent", False)
+
+
 # --------------------------------------------------------------------------
 # command line
 
@@ -2959,6 +3000,9 @@ def main() -> int:
         test_an_observation_leads_with_the_window_and_nothing_else,
         test_overlapping_tiles_do_not_double_report_a_word,
         test_words_on_one_baseline_become_one_label,
+        test_ocr_words_crossing_sort_buckets_still_match_a_phrase,
+        test_missing_text_suggests_nearest_visible_labels_without_clicking,
+        test_an_ocr_timeout_is_not_an_empty_scan,
         test_a_label_is_matched_exactly_before_partially,
         test_ocr_reads_both_polarities,
         test_a_command_that_cannot_start_fails_immediately,
