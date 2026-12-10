@@ -190,6 +190,31 @@ def test_hover_resolves_a_target_like_click() -> None:
           args.stale_ok and args.window == "app" and args.settle == 0.4, str(args))
 
 
+def test_an_empty_target_is_refused_before_the_session_is_touched() -> None:
+    import contextlib
+    import io
+
+    # Each would otherwise match every label on screen, or none at all.
+    for argv in (["click", ""], ["hover", "  "], ["wait", ""], ["drag", "Save", ""],
+                 ["scroll", "v", "2", "--at", ""]):
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                H.build_parser().parse_args(argv)
+        except SystemExit as exit_:
+            check(f"{argv} is a usage error", exit_.code == 2, str(exit_.code))
+            check(f"{argv} says the target is empty", "the target is empty" in stderr.getvalue(),
+                  stderr.getvalue())
+        else:
+            check(f"{argv} is refused", False)
+    try:
+        H.resolve_target(None, "", fresh=True, runs=[run_at("Save", 10, 10)])
+    except H.HarnessError as error:
+        check("a caller's empty target is refused too", "the target is empty" in str(error), str(error))
+    else:
+        check("an empty target must not resolve", False)
+
+
 def test_focus_is_returned_only_while_the_session_holds_it() -> None:
     """A window session maps on the host, which may focus it; that focus is
     given back. Focus the caller moved elsewhere while the session started is
@@ -2993,6 +3018,7 @@ def main() -> int:
         test_shared_options_are_accepted_either_side_of_the_command,
         test_start_takes_the_program_and_its_arguments_verbatim,
         test_hover_resolves_a_target_like_click,
+        test_an_empty_target_is_refused_before_the_session_is_touched,
         test_focus_is_returned_only_while_the_session_holds_it,
         test_a_bus_that_failed_to_start_says_why,
         test_a_session_is_named_after_its_program,
