@@ -3269,6 +3269,24 @@ def nearest_labels(runs: list[TextRun], target: str) -> str:
     return ", ".join(f"{run.ref}@{run.x},{run.y} {run.text!r}" for run in ranked[:6]) or "none"
 
 
+EMPTY_TARGET = (
+    "the target is empty, as an unset variable or a command substitution that"
+    " printed nothing leaves it; name a label, a reference or X,Y"
+)
+
+
+def target_argument(value: str) -> str:
+    """A target as the command line gives it, refused before anything runs.
+
+    An empty string is a substring of every label, so it would otherwise be
+    "ambiguous" against the whole screen, or present the moment a wait starts.
+    Either answer hides the real mistake, which is in the caller's script.
+    """
+    if not value.strip():
+        raise argparse.ArgumentTypeError(EMPTY_TARGET)
+    return value
+
+
 def resolve_target(
     session: Session,
     target: str,
@@ -3287,6 +3305,8 @@ def resolve_target(
     and a label that the tree does not carry does too, so nothing is lost by
     asking the cheap source first.
     """
+    if not target.strip():
+        raise HarnessError(EMPTY_TARGET)
     coordinate = re.fullmatch(r"\s*(\d+)\s*,\s*(\d+)\s*", target)
     if coordinate:
         return int(coordinate.group(1)), int(coordinate.group(2)), f"point {target}"
@@ -3890,7 +3910,7 @@ def build_parser() -> argparse.ArgumentParser:
     command("heal", "repair input-swallowing states", *acting)
 
     click_cmd = command("click", "click a ref, a visible label, or X,Y", *acting)
-    click_cmd.add_argument("target")
+    click_cmd.add_argument("target", type=target_argument)
     click_cmd.add_argument("--button", default="left", choices=["left", "right", "middle"])
     click_cmd.add_argument("--double", action="store_true")
     click_cmd.add_argument("--shot")
@@ -3904,7 +3924,7 @@ def build_parser() -> argparse.ArgumentParser:
     hover_cmd = command(
         "hover", "move the pointer to a ref, a visible label, or X,Y without clicking", *acting
     )
-    hover_cmd.add_argument("target")
+    hover_cmd.add_argument("target", type=target_argument)
     hover_cmd.add_argument("--shot")
     hover_cmd.add_argument("--settle", type=float, default=0.4)
     hover_cmd.add_argument(
@@ -3929,8 +3949,8 @@ def build_parser() -> argparse.ArgumentParser:
     key_cmd.add_argument("--settle", type=float, default=0.4)
 
     drag_cmd = command("drag", "press at one target, release at another", *acting)
-    drag_cmd.add_argument("start")
-    drag_cmd.add_argument("end")
+    drag_cmd.add_argument("start", type=target_argument)
+    drag_cmd.add_argument("end", type=target_argument)
     drag_cmd.add_argument("--button", default="left", choices=["left", "right", "middle"])
     drag_cmd.add_argument("--steps", type=int, default=24)
     drag_cmd.add_argument("--shot")
@@ -3939,7 +3959,7 @@ def build_parser() -> argparse.ArgumentParser:
     scroll_cmd = command("scroll", "scroll the pointer's surface", *acting)
     scroll_cmd.add_argument("axis", choices=["v", "h", "vertical", "horizontal"])
     scroll_cmd.add_argument("notches", type=float)
-    scroll_cmd.add_argument("--at", help="place the pointer at X,Y or a label first")
+    scroll_cmd.add_argument("--at", type=target_argument, help="place the pointer at X,Y or a label first")
     scroll_cmd.add_argument("--shot")
     scroll_cmd.add_argument("--settle", type=float, default=0.4)
 
@@ -3951,7 +3971,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     wait_cmd = command("wait", "wait for text to appear or disappear", *acting)
-    wait_cmd.add_argument("text")
+    wait_cmd.add_argument("text", type=target_argument)
     wait_cmd.add_argument("--gone", action="store_true")
     wait_cmd.add_argument("--timeout", type=float, default=25.0)
 
