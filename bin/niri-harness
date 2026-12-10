@@ -3271,7 +3271,7 @@ def nearest_labels(runs: list[TextRun], target: str) -> str:
 
 EMPTY_TARGET = (
     "the target is empty, as an unset variable or a command substitution that"
-    " printed nothing leaves it; name a label, a reference or X,Y"
+    " printed nothing leaves it"
 )
 
 
