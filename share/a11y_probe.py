@@ -36,8 +36,13 @@ INTERESTING = {
 
 
 def collect(node, out, window, frame, active, deadline, depth=0):
-    if time.monotonic() > deadline or depth > 64:
-        return
+    """Add what is under `node` to `out`, and say whether there was time for all
+    of it."""
+    if time.monotonic() > deadline:
+        return False
+    if depth > 64:
+        return True
+    whole = True
     try:
         role = node.get_role_name()
         name = (node.get_name() or "").strip()
@@ -84,11 +89,14 @@ def collect(node, out, window, frame, active, deadline, depth=0):
         for index in range(node.get_child_count()):
             child = node.get_child_at_index(index)
             if child is not None:
-                collect(child, out, window, frame, active, deadline, depth + 1)
+                whole &= collect(child, out, window, frame, active, deadline, depth + 1)
+                if not whole:
+                    break
     except Exception:
         # One unreachable node must not cost the rest of the tree; an
         # application can and does disappear mid-walk.
-        return
+        pass
+    return whole
 
 
 def main() -> int:
@@ -98,6 +106,7 @@ def main() -> int:
     desktop = Atspi.get_desktop(0)
     out: list[dict] = []
     frames = 0
+    whole = True
     count = desktop.get_child_count()
     for index in range(max(0, count)):
         app = desktop.get_child_at_index(index)
@@ -113,8 +122,8 @@ def main() -> int:
             except Exception:
                 continue
             frames += 1
-            collect(frame, out, title, frames, active, deadline)
-    json.dump({"applications": max(0, count), "nodes": out}, sys.stdout)
+            whole &= collect(frame, out, title, frames, active, deadline)
+    json.dump({"applications": max(0, count), "nodes": out, "whole": whole}, sys.stdout)
     return 0
 
 

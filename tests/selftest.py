@@ -1879,7 +1879,8 @@ def test_a_tree_that_cannot_be_used_says_so_instead_of_looking_unfurnished() -> 
     """
     probe_source = """
 import json, os, sys
-print(json.dumps({"nodes": json.loads(os.environ["FAKE_NODES"])}))
+print(json.dumps({"nodes": json.loads(os.environ["FAKE_NODES"]),
+                  "whole": "FAKE_CUT" not in os.environ}))
 sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
 """
     node = {"frame": 1, "window": "Alpha", "text": "Open", "role": "push button",
@@ -1909,7 +1910,7 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
                 try:
                     return H.a11y_runs(session)
                 finally:
-                    for key in ("FAKE_NODES", "FAKE_STATUS"):
+                    for key in ("FAKE_NODES", "FAKE_STATUS", "FAKE_CUT"):
                         os.environ.pop(key, None)
 
             runs, forgone = run([node])
@@ -1945,17 +1946,27 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
                   runs is None and forgone is not None,
                   f"{runs} {forgone!r}")
 
+            runs, forgone = run([node], FAKE_CUT=1)
+            check("a tree that was cut short is used, and says so",
+                  [r.text for r in runs] == ["Open"] and "end" in (forgone or ""),
+                  f"{runs} {forgone!r}")
+            said = H.describe_warnings({"source": "a11y", "runs": runs, "forgone": forgone})
+            check("and observe warns of it", "in part" in "".join(said), repr(said))
+
             # `observe` can report the reason beside an empty list and let the
             # caller judge. Nothing else can: `wait --gone` and every lookup by
             # label read an empty answer as absence, and an observer that has
             # forbidden the screen has nothing to check that against - so a
             # discarded tree would close a dialog that is still open.
-            def located(nodes):
+            def located(nodes, target="Open", cut=False):
                 os.environ["FAKE_NODES"] = json.dumps(nodes)
+                if cut:
+                    os.environ["FAKE_CUT"] = "1"
                 try:
-                    return H.locate(session, prefer="a11y", targets=["Open"])
+                    return H.locate(session, prefer="a11y", targets=[target])
                 finally:
                     os.environ.pop("FAKE_NODES", None)
+                    os.environ.pop("FAKE_CUT", None)
 
             try:
                 refused = str(located([node, twin]))
@@ -1963,6 +1974,15 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
                 refused = str(error)
             check("a tree the screen cannot check is not reported as absence",
                   "window" in refused and "a11y" in refused, repr(refused))
+
+            try:
+                refused = str(located([node], target="Save", cut=True))
+            except H.HarnessError as error:
+                refused = str(error)
+            check("nor is what a tree that was cut short doesn't name",
+                  "end" in refused and "a11y" in refused, repr(refused))
+            runs, _, _ = located([node], cut=True)
+            check("what it does name is found", [r.text for r in runs] == ["Open"], str(runs))
 
             runs, source, _ = located([])
             check("and an application that declares nothing still answers so",
