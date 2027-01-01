@@ -178,7 +178,7 @@ tree was not used. `--no-text` skips OCR. The frame it looked at is saved as
 
 | Command | What it does |
 | --- | --- |
-| `click TARGET` | Click. `--double`, `--button right\|middle`, `--stale-ok` to reuse the last `observe` instead of looking again. |
+| `click TARGET` | Click. `--double`, `--button right\|middle\|back\|forward`, `--stale-ok` to reuse the last `observe` instead of looking again. |
 | `hover TARGET` | Move the pointer onto a target without clicking, for tooltips and hover states. `--stale-ok`. |
 | `type TEXT` | Type literal text into the focused widget. Tab and a line ending (`\n`, `\r` or `\r\n`) press Tab and Enter; other control characters are refused. `--stdin` reads the text from stdin instead, and reports only its length, even in errors, for secrets. A trailing newline there presses Enter too, so use `printf %s "$secret"` rather than `echo` unless you want to submit. |
 | `key CHORD...` | Press chords, e.g. `key ctrl+s`, `key ctrl+shift+w Escape`. |

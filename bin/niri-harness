@@ -3911,7 +3911,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     click_cmd = command("click", "click a ref, a visible label, or X,Y", *acting)
     click_cmd.add_argument("target", type=target_argument)
-    click_cmd.add_argument("--button", default="left", choices=["left", "right", "middle"])
+    click_cmd.add_argument(
+        "--button", default="left", choices=["left", "right", "middle", "back", "forward"]
+    )
     click_cmd.add_argument("--double", action="store_true")
     click_cmd.add_argument("--shot")
     click_cmd.add_argument("--settle", type=float, default=0.4)

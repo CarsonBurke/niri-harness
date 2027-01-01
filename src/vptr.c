@@ -11,6 +11,8 @@
 #define BTN_LEFT 0x110
 #define BTN_RIGHT 0x111
 #define BTN_MIDDLE 0x112
+#define BTN_SIDE 0x113
+#define BTN_EXTRA 0x114
 
 static struct wl_seat *seat;
 static struct wl_output *output;
@@ -57,6 +59,9 @@ static uint32_t btn_of(const char *s) {
   if (!strcmp(s, "left") || !strcmp(s, "l")) return BTN_LEFT;
   if (!strcmp(s, "right") || !strcmp(s, "r")) return BTN_RIGHT;
   if (!strcmp(s, "middle") || !strcmp(s, "m")) return BTN_MIDDLE;
+  // What a mouse's thumb buttons send, which toolkits call back and forward.
+  if (!strcmp(s, "back")) return BTN_SIDE;
+  if (!strcmp(s, "forward")) return BTN_EXTRA;
   fprintf(stderr, "unknown button %s\n", s);
   exit(2);
 }
