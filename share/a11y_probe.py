@@ -96,7 +96,8 @@ def collect(node, out, window, frame, active, deadline, depth=0):
         # One unreachable node must not cost the rest of the tree; an
         # application can and does disappear mid-walk.
         pass
-    return whole
+    # A call that took too long can have been the last one.
+    return whole and time.monotonic() <= deadline
 
 
 def main() -> int:

@@ -1866,6 +1866,39 @@ def test_controls_are_never_taken_from_a_window_other_than_the_one_in_hand() -> 
           str(H.nodes_for_window(unnumbered, {"title": "Untitled Document"})))
 
 
+def test_a_wait_goes_by_a_look_that_began_after_what_it_waits_for() -> None:
+    """One look can take longer than the whole timeout, and tells only of the
+    moment it began. A wait that stopped after that one would call a dialog that
+    closed meanwhile still open, and one whose tree was cut short would give up
+    though the next could be read in time."""
+    seen = [H.TextRun("a1", "Save", 0, 0, 10, 10, 1.0)]
+    originals = H.load_session, H.take_lease, H.locate
+    H.load_session = lambda _name: None
+    H.take_lease = lambda _session: None
+    try:
+        for name, argv, looks, passes in (
+            ("a dialog that closed during a long look is gone", ["--gone"], [seen, []], True),
+            ("one that stays is still there", ["--gone"], [seen, seen], False),
+            ("a look that was cut short is made again", [], [None, seen], True),
+            ("but not for ever", [], [None, None], False),
+        ):
+            left = list(looks)
+
+            def locate(_session, **_options):
+                # Longer than the timeout.
+                time.sleep(0.15)
+                look = left.pop(0)
+                if look is None:
+                    raise H.TreeCutShort("cut short")
+                return look, "a11y", None
+
+            H.locate = locate
+            status = H.main(["--no-heal", "--observer", "a11y", "wait", "Save", "--timeout", "0.1", *argv])
+            check(name, (status == 0) == passes and not left, f"{status} {left}")
+    finally:
+        H.load_session, H.take_lease, H.locate = originals
+
+
 def test_a_tree_that_cannot_be_used_says_so_instead_of_looking_unfurnished() -> None:
     """An empty answer from the tree has four causes and only one is benign.
 
@@ -1981,6 +2014,8 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
                 refused = str(error)
             check("nor is what a tree that was cut short doesn't name",
                   "end" in refused and "a11y" in refused, repr(refused))
+            runs, _, _ = located([dict(node, role="menu")], cut=True)
+            check("a menu it names is found too", [r.text for r in runs] == ["Open"], str(runs))
             runs, _, _ = located([node], cut=True)
             check("what it does name is found", [r.text for r in runs] == ["Open"], str(runs))
 
@@ -3069,6 +3104,7 @@ def main() -> int:
         test_heal_claims_no_repair_it_did_not_make,
         test_keys_arrive_as_a_physical_keyboard_sends_them,
         test_controls_are_never_taken_from_a_window_other_than_the_one_in_hand,
+        test_a_wait_goes_by_a_look_that_began_after_what_it_waits_for,
         test_a_tree_that_cannot_be_used_says_so_instead_of_looking_unfurnished,
         test_injectors_refuse_to_run_outside_the_harness,
         test_exec_never_reaches_the_callers_desktop,

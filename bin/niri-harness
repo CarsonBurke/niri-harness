@@ -127,6 +127,10 @@ class HarnessError(RuntimeError):
     """A failure the caller can act on, reported without a traceback."""
 
 
+class TreeCutShort(HarnessError):
+    """What was looked for may be in the part of the tree that wasn't read."""
+
+
 # --------------------------------------------------------------------------
 # process plumbing
 
@@ -3000,14 +3004,17 @@ def locate(
     if prefer != "ocr":
         declared, forgone = a11y_runs(session, window_match=window_match)
         if declared:
-            missing = needs_screen(declared, targets)
-            if prefer == "a11y" and missing and forgone is not None:
+            if (
+                prefer == "a11y"
+                and forgone is not None
+                and any(not match_runs(declared, target) for target in targets or [])
+            ):
                 # What is missing may be in the part that wasn't read.
-                raise HarnessError(
+                raise TreeCutShort(
                     f"the accessibility tree could not be relied on: {forgone};"
                     " and --observer a11y forbids reading the screen instead"
                 )
-            if prefer == "a11y" or not missing:
+            if prefer == "a11y" or not needs_screen(declared, targets):
                 return declared, "a11y", None
             frame = wait_stable(session)
             return merge_sources(declared, ocr_runs(frame)), "a11y+ocr", frame
@@ -4178,17 +4185,28 @@ def main(argv: list[str] | None = None) -> int:
             lowered = args.text.lower()
             first = True
             runs: list[TextRun] = []
-            while time.monotonic() < deadline:
+            while True:
+                # Each look tells of the moment it began or soon after, and can
+                # take longer than all of the timeout. So the last one begins
+                # once that is over.
+                last = time.monotonic() >= deadline
                 # Naming the target is what makes `--gone` trustworthy: the
                 # tree answering without it is not evidence of absence, and
                 # without this the wait would report a dialog closed while it
                 # was still on screen.
-                runs, _, _ = locate(
-                    session,
-                    window_match=args.window,
-                    prefer=args.observer,
-                    targets=[args.text],
-                )
+                try:
+                    runs, _, _ = locate(
+                        session,
+                        window_match=args.window,
+                        prefer=args.observer,
+                        targets=[args.text],
+                    )
+                except TreeCutShort:
+                    # The next one may be read in time.
+                    if last:
+                        raise
+                    time.sleep(0.5)
+                    continue
                 present = any(lowered in r.text.lower() for r in runs)
                 if first and args.gone and not present and args.observer == "a11y":
                     # Absence is the one claim the tree cannot make on its own.
@@ -4215,6 +4233,8 @@ def main(argv: list[str] | None = None) -> int:
                         as_json=args.json,
                     )
                     return 0
+                if last:
+                    break
                 time.sleep(0.5)
             raise HarnessError(
                 f"{args.text!r} was still "
