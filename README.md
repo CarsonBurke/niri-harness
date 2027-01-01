@@ -271,6 +271,8 @@ label as missing, it always checks the screen too.
 - `--observer a11y` uses only the tree. It is the fastest option and the one to
   use in tight loops. It refuses `wait --gone` for a label it has never seen,
   because a label missing from the tree may still be on screen.
+  On a busy computer a large window's tree can take seconds to read. After
+  fifteen the harness stops, and `observe` says that the list may lack some.
 - `--observer ocr` uses only the screen.
 
 Accessibility coordinates are relative to the window, and Wayland does not tell
